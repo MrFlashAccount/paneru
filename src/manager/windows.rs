@@ -1,8 +1,8 @@
 use accessibility_sys::{
-    AXUIElementCreateApplication, AXUIElementRef, AXValueCreate, AXValueGetValue,
-    kAXFloatingWindowSubrole, kAXPositionAttribute, kAXRaiseAction, kAXSizeAttribute,
-    kAXStandardWindowSubrole, kAXUnknownSubrole, kAXValueTypeCGPoint, kAXValueTypeCGSize,
-    kAXWindowRole,
+    AXUIElementCreateApplication, AXUIElementIsAttributeSettable, AXUIElementRef, AXValueCreate,
+    AXValueGetValue, kAXFloatingWindowSubrole, kAXPositionAttribute, kAXRaiseAction,
+    kAXSizeAttribute, kAXStandardWindowSubrole, kAXUnknownSubrole, kAXValueTypeCGPoint,
+    kAXValueTypeCGSize, kAXWindowRole,
 };
 use bevy::ecs::component::Component;
 use bevy::math::IRect;
@@ -29,6 +29,7 @@ use crate::util::{AXUIAttributes, AXUIWrapper, MacResult};
 
 mod enhanced_ui;
 mod focus;
+mod resize;
 
 /// macOS may partially apply an AX width increase when the requested right edge
 /// would be far outside the display. Moving the partial result left by the
@@ -69,6 +70,9 @@ pub trait WindowApi: Send + Sync {
     fn is_full_screen(&self) -> bool;
     fn reposition(&mut self, origin: Origin);
     fn resize(&mut self, size: Size);
+    /// Restores a persisted oversized target. Unlike ordinary layout resizing,
+    /// this may stage one zero-growth resize offscreen, then restore the origin.
+    fn restore_oversized_size(&mut self, size: Size);
     fn update_frame(&mut self) -> Result<IRect>;
     /// Starts a no-raise focus request. Returns `true` when the target belongs
     /// to the currently focused application and the activation event must be
@@ -147,6 +151,18 @@ pub struct WindowOS {
 }
 
 impl WindowOS {
+    fn resize_for_intent(&mut self, size: Size, intent: resize::Intent) {
+        if self.frame.size() == size {
+            return;
+        }
+        enhanced_ui::disable(self);
+        let id = self.id;
+        if let Err(err) = resize::apply(self, id, size, intent) {
+            warn!(window_id = id, %err, "Native resize transaction failed");
+        }
+        enhanced_ui::reenable(self);
+    }
+
     /// Creates a new `Window` instance using an empty configuration.
     /// Non-standard windows are rejected unless they match a `manage = true` rule.
     ///
@@ -270,7 +286,7 @@ impl WindowOS {
             .clone()
     }
 
-    fn set_ax_position(&mut self, origin: Origin) {
+    fn set_ax_position(&mut self, origin: Origin) -> Result<()> {
         let mut point = CGPoint::new(
             f64::from(origin.x + self.horizontal_padding),
             f64::from(origin.y + self.vertical_padding),
@@ -281,22 +297,23 @@ impl WindowOS {
                 NonNull::from(&mut point).as_ptr().cast(),
             )
         };
-        if let Ok(position) = AXUIWrapper::retain(position_ref) {
-            crate::frame_metrics::record_ax_position_write(self.id);
-            unsafe {
-                AXUIElementSetAttributeValue(
-                    self.ax_element.as_ptr(),
-                    CFString::from_static_str(kAXPositionAttribute).as_ref(),
-                    position.as_ref(),
-                )
-            };
-            let size = self.frame.size();
-            self.frame.min = origin;
-            self.frame.max = origin + size;
+        let position = AXUIWrapper::retain(position_ref)?;
+        crate::frame_metrics::record_ax_position_write(self.id);
+        unsafe {
+            AXUIElementSetAttributeValue(
+                self.ax_element.as_ptr(),
+                CFString::from_static_str(kAXPositionAttribute).as_ref(),
+                position.as_ref(),
+            )
         }
+        .to_result(function_name!())?;
+        let size = self.frame.size();
+        self.frame.min = origin;
+        self.frame.max = origin + size;
+        Ok(())
     }
 
-    fn set_ax_size(&mut self, size: Size) {
+    fn set_ax_size(&mut self, size: Size) -> Result<()> {
         let width_padding = 2 * self.horizontal_padding;
         let height_padding = 2 * self.vertical_padding;
         let mut cgsize = CGSize::new(
@@ -309,16 +326,19 @@ impl WindowOS {
                 NonNull::from(&mut cgsize).as_ptr().cast(),
             )
         };
-        if let Ok(size_value) = AXUIWrapper::retain(size_ref) {
-            unsafe {
-                AXUIElementSetAttributeValue(
-                    self.ax_element.as_ptr(),
-                    CFString::from_static_str(kAXSizeAttribute).as_ref(),
-                    size_value.as_ref(),
-                )
-            };
-            self.frame.max = self.frame.min + size;
-        }
+        let size_value = AXUIWrapper::retain(size_ref)?;
+        let result = unsafe {
+            AXUIElementSetAttributeValue(
+                self.ax_element.as_ptr(),
+                CFString::from_static_str(kAXSizeAttribute).as_ref(),
+                size_value.as_ref(),
+            )
+        };
+        debug!(target: "paneru::restore_diagnostics", event = "ax_size_result",
+            window_id = self.id, requested_width = size.x, result);
+        result.to_result(function_name!())?;
+        self.frame.max = self.frame.min + size;
+        Ok(())
     }
 
     /// Makes the window the key window for its application by sending synthesized events.
@@ -432,56 +452,19 @@ impl WindowApi for WindowOS {
             return;
         }
         enhanced_ui::disable(self);
-        self.set_ax_position(origin);
+        if let Err(err) = self.set_ax_position(origin) {
+            warn!(window_id = self.id, %err, "AX position request failed");
+        }
         enhanced_ui::reenable(self);
     }
 
     #[instrument(level = Level::TRACE)]
     fn resize(&mut self, size: Size) {
-        if self.frame.size() == size {
-            trace!("already correct size.");
-            return;
-        }
-        let previous_frame = self.frame;
-        let target_origin = previous_frame.min;
-        enhanced_ui::disable(self);
-        self.set_ax_size(size);
+        self.resize_for_intent(size, resize::Intent::Layout);
+    }
 
-        let mut previous_observed_frame = previous_frame;
-        let mut staged = false;
-        for attempt in 1..=3 {
-            let Ok(actual_frame) = self.update_frame() else {
-                break;
-            };
-            let Some(staging_origin) =
-                resize_staging_origin(previous_observed_frame, actual_frame, size.x)
-            else {
-                break;
-            };
-            debug!(
-                attempt,
-                requested_width = size.x,
-                actual_width = actual_frame.width(),
-                staging_x = staging_origin.x,
-                "retrying partially constrained AX resize from an offscreen origin"
-            );
-            staged = true;
-            previous_observed_frame = actual_frame;
-            self.set_ax_position(staging_origin);
-            self.set_ax_size(size);
-        }
-
-        if staged {
-            if let Ok(final_frame) = self.update_frame() {
-                debug!(
-                    requested_width = size.x,
-                    actual_width = final_frame.width(),
-                    "completed staged AX resize"
-                );
-            }
-            self.set_ax_position(target_origin);
-        }
-        enhanced_ui::reenable(self);
+    fn restore_oversized_size(&mut self, size: Size) {
+        self.resize_for_intent(size, resize::Intent::RestoreOversized);
     }
 
     /// Updates the internal `frame` of the window by querying its current position and size from the Accessibility API.
@@ -672,6 +655,38 @@ impl WindowApi for WindowOS {
             // Get first corner radius (usually all corners are the same)
             radii.get(0)?.as_i64().map(|v| v as f64)
         })
+    }
+}
+
+impl resize::Backend for WindowOS {
+    fn frame(&self) -> IRect {
+        self.frame
+    }
+
+    fn read_frame(&mut self) -> Result<IRect> {
+        self.update_frame()
+    }
+
+    fn set_size(&mut self, size: Size) -> Result<()> {
+        self.set_ax_size(size)
+    }
+
+    fn set_position(&mut self, origin: Origin) -> Result<()> {
+        self.set_ax_position(origin)
+    }
+
+    fn size_is_settable(&self) -> Result<bool> {
+        let mut settable = 0;
+        let attribute = CFString::from_static_str(kAXSizeAttribute);
+        unsafe {
+            AXUIElementIsAttributeSettable(
+                self.ax_element.as_ptr(),
+                std::ptr::from_ref::<CFString>(attribute.as_ref()).cast(),
+                &raw mut settable,
+            )
+        }
+        .to_result(function_name!())?;
+        Ok(settable != 0)
     }
 }
 

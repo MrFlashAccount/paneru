@@ -312,7 +312,7 @@ impl PlatformCallbacks {
                     );
                 }
             } else if frame_display_id.is_some() {
-                // macOS 11-13 use a timer fallback. Native input sources may
+                // Use a timer when the display link cannot be armed. Input sources may
                 // remain serviceable without returning after every handled
                 // source. This blocks until the frame interval expires and
                 // cannot spin under dense input.
@@ -408,7 +408,7 @@ mod tests {
     #[test]
     fn macos_major_version_returns_valid() {
         let v = super::macos_major_version();
-        assert!(v >= 13, "expected macOS 13+, got {v}");
+        assert!(v >= 26, "expected macOS 26+, got {v}");
     }
 
     #[test]

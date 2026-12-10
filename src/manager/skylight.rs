@@ -236,6 +236,12 @@ unsafe extern "C" {
         cid: ConnID,
     ) -> *mut CFArray<CFDictionary<CFString, CFString>>;
 
+    pub fn SLSCopySpacesForWindows(
+        cid: ConnID,
+        mask: i32,
+        window_ids: *const CFArray,
+    ) -> *mut CFArray<CFNumber>;
+
     /// Copies a list of associated windows for a given window ID.
     /// This typically refers to child windows or windows grouped with the primary window.
     ///

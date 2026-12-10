@@ -2,6 +2,7 @@
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+cd "$ROOT"
 VERSION="${1:-$(/usr/bin/awk -F '"' '/^version = / { print $2; exit }' "$ROOT/Cargo.toml")}"
 BUNDLE_VERSION="$("$ROOT/scripts/resolve-bundle-version.sh" "$VERSION")"
 BUILD_ARCHS="${PANERU_BUILD_ARCHS:-host}"
@@ -58,6 +59,18 @@ case "$BUILD_ARCHS" in
     exit 1
     ;;
 esac
+
+# Sparkle reads the plist, while macOS also checks the executable. Refuse to
+# package a stale Cargo artifact (or a universal slice) targeting a different OS.
+minimum_os="$(/usr/bin/plutil -extract LSMinimumSystemVersion raw "$ROOT/assets/Info.plist")"
+executable_archs="$(/usr/bin/lipo -archs "$BUILT_EXECUTABLE")"
+for arch in $executable_archs; do
+  binary_minimum="$(xcrun vtool -arch "$arch" -show-build "$BUILT_EXECUTABLE" | awk '$1 == "minos" {print $2}')"
+  [[ "$binary_minimum" == "$minimum_os" ]] || {
+    echo "$arch binary targets macOS '$binary_minimum'; Info.plist requires '$minimum_os'." >&2
+    exit 1
+  }
+done
 
 SPARKLE_ROOT="${SPARKLE_DIR:-$("$ROOT/scripts/download-sparkle.sh")}"
 if [[ -d "$SPARKLE_ROOT/Sparkle.framework" ]]; then

@@ -1346,6 +1346,14 @@ fn test_startup_restore_keeps_one_selected_row_and_hides_inactive_rows() {
         inactive.is_some(),
         "inactive restored rows should be hidden with previous position"
     );
+    assert!(
+        harness
+            .mock_state
+            .focus_attempts()
+            .iter()
+            .all(|id| *id == 1),
+        "startup must not request focus on the pre-restore row"
+    );
 }
 
 fn saved_display(display_id: u32, active: bool) -> SavedDisplay {

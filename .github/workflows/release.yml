@@ -14,10 +14,8 @@ permissions:
 jobs:
   release:
     name: Build Apple Silicon app and publish release
-    runs-on: macos-15
+    runs-on: macos-26
     environment: release
-    env:
-      MACOSX_DEPLOYMENT_TARGET: "11.0"
 
     steps:
       - name: Checkout
@@ -65,9 +63,9 @@ jobs:
             ~/.cargo/registry
             ~/.cargo/git
             target/release
-          key: paneru-${{ runner.os }}-${{ runner.arch }}-${{ steps.rust_cache_key.outputs.version }}-arm64-${{ hashFiles('Cargo.lock') }}
+          key: paneru-release-macos26-${{ runner.arch }}-${{ steps.rust_cache_key.outputs.version }}-${{ hashFiles('Cargo.lock') }}
           restore-keys: |
-            paneru-${{ runner.os }}-${{ runner.arch }}-${{ steps.rust_cache_key.outputs.version }}-arm64-
+            paneru-release-macos26-${{ runner.arch }}-${{ steps.rust_cache_key.outputs.version }}-
 
       - name: Verify updater configuration
         run: |
@@ -132,6 +130,12 @@ jobs:
           cp "$feed_dir/appcast.xml" "$APPCAST_PATH"
 
           xmllint --noout "$APPCAST_PATH"
+          minimum_os="$(plutil -extract LSMinimumSystemVersion raw "$APP_PATH/Contents/Info.plist")"
+          feed_minimum="$(xmllint --xpath 'string(/rss/channel/item/*[local-name()="minimumSystemVersion" and namespace-uri()="http://www.andymatuschak.org/xml-namespaces/sparkle"])' "$APPCAST_PATH")"
+          [[ "$feed_minimum" == "$minimum_os" ]] || {
+            echo "Sparkle feed minimum '$feed_minimum' does not match app minimum '$minimum_os'."
+            exit 1
+          }
           grep -q 'sparkle:edSignature=' "$APPCAST_PATH"
           grep -q 'sparkle-signatures:' "$APPCAST_PATH"
           printf '%s' "$SPARKLE_PRIVATE_KEY" \
@@ -186,7 +190,7 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          notes="Paneru $RELEASE_TAG. The app is ad-hoc signed and not notarized, so macOS may show a warning on first launch."
+          notes="Paneru $RELEASE_TAG requires macOS 26 or later on Apple Silicon. The app is ad-hoc signed and not notarized, so macOS may show a warning on first launch."
           if gh release view "$RELEASE_TAG" >/dev/null 2>&1; then
             gh release upload "$RELEASE_TAG" "$ZIP_PATH" "$DMG_PATH" "$APPCAST_PATH" --clobber
             gh release edit "$RELEASE_TAG" --latest

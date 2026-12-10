@@ -164,7 +164,6 @@ pub(crate) fn finish_setup(
     _main_thread: NonSend<AxMainThread>,
     process_query: Query<Entity, With<ExistingMarker>>,
     windows: Windows,
-    applications: Query<&Application>,
     mut workspaces: Query<(&mut LayoutStrip, Has<ActiveWorkspaceMarker>, &ChildOf)>,
     window_manager: Res<WindowManager>,
     mut commands: Commands,
@@ -179,8 +178,7 @@ pub(crate) fn finish_setup(
         windows.iter().size_hint()
     );
 
-    let mut focused_managed_window = false;
-    for (mut strip, active_strip, _) in &mut workspaces {
+    for (mut strip, _, _) in &mut workspaces {
         debug!("space {}: before refresh {strip:?}", strip.id());
         let workspace_windows = window_manager
             .windows_in_workspace(strip.id())
@@ -220,29 +218,44 @@ pub(crate) fn finish_setup(
             }
         }
         debug!("space {}: after refresh {strip:?}", strip.id());
+    }
 
-        if active_strip && let Some(entity) = strip.first().ok().and_then(|column| column.top()) {
-            commands.focus_entity(entity, true);
-            focused_managed_window = true;
-        }
+    commands.remove_resource::<Initializing>();
+    commands.trigger(RestoreWindowState::startup());
+    // Native focus before restore can later activate the old row and undo the
+    // saved selection. Resolve the initial target only after restore's commands
+    // have rebuilt and selected the final layout, including unmatched fallback.
+    commands.run_system_cached(focus_initial_layout);
+}
+
+#[allow(clippy::needless_pass_by_value)]
+fn focus_initial_layout(
+    _main_thread: NonSend<AxMainThread>,
+    windows: Windows,
+    applications: Query<&Application>,
+    workspaces: Query<&LayoutStrip, With<ActiveWorkspaceMarker>>,
+    mut commands: Commands,
+) {
+    if let Some(entity) = workspaces
+        .iter()
+        .find_map(|strip| strip.first().ok().and_then(|column| column.top()))
+    {
+        commands.focus_entity(entity, true);
+        return;
     }
 
     // An all-floating workspace has no strip member to receive the initial
     // focus marker. Mirror the frontmost app's AX focus so menu actions such as
     // Toggle Managed work immediately after launch.
-    if !focused_managed_window
-        && let Some(focused_window_id) = applications
-            .iter()
-            .find(|app| app.is_frontmost())
-            .and_then(|app| app.focused_window_id().ok())
+    if let Some(focused_window_id) = applications
+        .iter()
+        .find(|app| app.is_frontmost())
+        .and_then(|app| app.focused_window_id().ok())
         && let Some((_, entity)) = windows.find(focused_window_id)
         && let Ok(mut entity_commands) = commands.get_entity(entity)
     {
         entity_commands.try_insert(FocusedMarker);
     }
-
-    commands.remove_resource::<Initializing>();
-    commands.trigger(RestoreWindowState::startup());
 }
 
 /// Handles the event when a new application is launched. It creates a `Process` and `Application` object,
@@ -614,6 +627,7 @@ pub(super) fn window_resized_update_frame(
             &Position,
             &mut Bounds,
             Option<&Unmanaged>,
+            Option<&ResizeMarker>,
         ),
         Without<LayoutStrip>,
     >,
@@ -624,7 +638,7 @@ pub(super) fn window_resized_update_frame(
             continue;
         };
 
-        let Some((mut window, entity, position, mut bounds, unmanaged)) = windows
+        let Some((mut window, entity, position, mut bounds, unmanaged, resize)) = windows
             .iter_mut()
             .find(|window| window.0.id() == *window_id)
         else {
@@ -645,6 +659,10 @@ pub(super) fn window_resized_update_frame(
 
         let old_frame = IRect::from_corners(position.0, position.0 + bounds.0);
         if old_frame.size() != new_frame.size() {
+            debug!(target: "paneru::restore_diagnostics", event = "native_resize_observed",
+                window_id = *window_id, pid = ?window.pid().ok(),
+                previous_width = old_frame.width(), observed_width = new_frame.width(),
+                pending_width = ?resize.map(|resize| resize.0.x), tabbed);
             if tabbed {
                 bounds.bypass_change_detection().0 = new_frame.size();
             } else {
@@ -674,7 +692,7 @@ pub(super) fn window_resized_update_frame(
         let diff = old_frame.min.y - new_frame.min.y;
         if diff.abs() > 0
             && let Some(above_entity) = strip.above(entity)
-            && let Ok((_, _, _, mut above_bounds, _)) = windows.get_mut(above_entity)
+            && let Ok((_, _, _, mut above_bounds, _, _)) = windows.get_mut(above_entity)
             && above_bounds.0.y - diff > 200
         {
             above_bounds.0.y -= diff;
@@ -1043,13 +1061,16 @@ pub(super) fn commit_window_size(
             &mut WidthRatio,
             Option<&WindowDisposition>,
             Option<&Unmanaged>,
+            Option<&ResizeMarker>,
+            Option<&super::restore::RestoredWidth>,
         ),
         Changed<Bounds>,
     >,
     strips: Query<(&LayoutStrip, &ChildOf)>,
     displays: Query<&Display>,
 ) {
-    for (entity, mut window, size, mut width_ratio, disposition, unmanaged) in &mut resized_windows
+    for (entity, mut window, size, mut width_ratio, disposition, unmanaged, resize, restored) in
+        &mut resized_windows
     {
         if !disposition
             .copied()
@@ -1058,6 +1079,7 @@ pub(super) fn commit_window_size(
         {
             continue;
         }
+        let mut restore_oversized = false;
         if let Some(ratio) = width_ratio_for_owner(
             entity,
             size.0.x,
@@ -1068,9 +1090,21 @@ pub(super) fn commit_window_size(
                     .map(|display| (strip, display.bounds().width()))
             }),
         ) {
+            restore_oversized = ratio > 1.0 && restored.is_some_and(|intent| intent.ratio() > 1.0);
+            // Intermediate animation frames are intentionally omitted. Native
+            // observations and the final verifier record requested/actual sizes.
+            if resize.is_none() && (width_ratio.0 - ratio).abs() > f64::EPSILON {
+                debug!(target: "paneru::restore_diagnostics", event = "settled_width_committed",
+                    window_id = window.id(), pid = ?window.pid().ok(),
+                    width = size.0.x, previous_ratio = width_ratio.0, ratio);
+            }
             width_ratio.0 = ratio;
         }
-        window.resize(size.0);
+        if restore_oversized {
+            window.restore_oversized_size(size.0);
+        } else {
+            window.resize(size.0);
+        }
     }
 }
 
