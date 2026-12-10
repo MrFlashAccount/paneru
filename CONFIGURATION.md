@@ -288,6 +288,8 @@ If a managed application is closed and launched again, its window returns to
 the saved strip, order, width, and pan position. Missing windows are omitted
 from the live strip, but their logical slots remain in the persisted catalog so
 restarting Paneru while an app is closed does not erase its placement.
+There is no expiration time for a saved slot: the same matching rules apply
+after a short restart or a long absence.
 Explicitly switching a window out of Managed Mode removes that slot.
 Opening another ordinary window of the same application does not remove the
 saved slot. Passthrough/floating configuration suppresses restoration without
@@ -340,6 +342,13 @@ Fallback matching is only used when it is unambiguous. If multiple current
 windows could match the same saved window, Paneru skips that saved window rather
 than moving the wrong one.
 
+Some applications create a replacement window before destroying their previous
+window. The old window keeps its slot while it exists. Paneru remembers newly
+discovered compatible candidates and retries when the old owner disappears,
+restoring the unique replacement's saved position and width. This retry is
+event-driven, not polling; it does not sweep existing passthrough windows into
+the stack. An explicit Toggle Managed choice cancels a pending handoff.
+
 If a saved app or window is missing, the default `"ignore"` policy omits it from
 the current live layout without deleting its durable slot. Empty stacks, tab
 groups, columns, and virtual rows are compacted in memory. If the previously
@@ -359,6 +368,27 @@ create placeholder displays or off-screen state for disconnected monitors.
 
 For matched windows, restore reapplies the saved width ratio and horizontal
 strip pan. Older state files without those optional fields remain compatible.
+The saved width remains the target when an application's temporary startup
+window rejects it or reports its default size. Paneru makes at most two
+additional event-driven resize attempts per restored window; it does not poll
+or discard the saved target when those attempts are exhausted. A replacement
+window still inherits that target. Explicit Paneru width commands and native
+edge drags supersede it; automatic resize notifications and ordinary clicks do
+not. Moving to another display or explicitly joining columns adopts the width
+chosen by that operation.
+When macOS accepts an oversized restore request without growing the window,
+Paneru may temporarily move a resizable window left, retry the size, and return
+it to its original origin. That bounded native transaction does not change the
+saved strip position. Normal layout resizing does not use this zero-growth
+fallback, and windows reporting a non-settable size are not staged.
+
+To investigate a lost size or ownership, enable the dedicated tracing target
+`paneru::restore_diagnostics=debug` in `RUST_LOG` and capture stderr when launching
+Paneru. It records numeric window/process IDs, discovery and handoff decisions,
+requested/observed widths, resize verification, and catalog updates. It does not
+record window titles, document contents, or accessibility identifiers. This
+target is disabled by default; logs are diagnostic evidence, not a substitute
+for the saved state. Keep captures private and remove them after diagnosis.
 
 ---
 

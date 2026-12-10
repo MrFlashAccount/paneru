@@ -121,6 +121,7 @@ pub(crate) fn load_restore_state(
         return;
     }
     if let Some(state) = store.and_then(|store| store.0.load()) {
+        log_snapshot("catalog_loaded", &state);
         commands.insert_resource(state);
     }
 }
@@ -153,6 +154,7 @@ pub(crate) fn track_dirty_state(
     mut removed_positions: RemovedComponents<Position>,
     mut removed_bounds: RemovedComponents<Bounds>,
     mut removed_widths: RemovedComponents<WidthRatio>,
+    mut removed_restored_widths: RemovedComponents<super::restore::RestoredWidth>,
     mut removed_parents: RemovedComponents<ChildOf>,
     mut removed_displays: RemovedComponents<Display>,
     mut removed_active_workspaces: RemovedComponents<ActiveWorkspaceMarker>,
@@ -165,6 +167,7 @@ pub(crate) fn track_dirty_state(
         || removed_positions.read().next().is_some()
         || removed_bounds.read().next().is_some()
         || removed_widths.read().next().is_some()
+        || removed_restored_widths.read().next().is_some()
         || removed_parents.read().next().is_some()
         || removed_displays.read().next().is_some()
         || removed_active_workspaces.read().next().is_some()
@@ -286,6 +289,7 @@ fn save_snapshot(
     });
     match store.0.save(&snapshot) {
         Ok(()) => {
+            log_snapshot("catalog_saved", &snapshot);
             if create_catalog {
                 commands.insert_resource(SessionRestore::from_live_snapshot(snapshot));
             }
@@ -295,6 +299,15 @@ fn save_snapshot(
         Err(err) => {
             state.save_failed(now);
             warn!(%err, "failed to save dirty state; retry scheduled");
+        }
+    }
+}
+
+fn log_snapshot(event: &'static str, state: &PaneruState) {
+    if tracing::enabled!(target: "paneru::restore_diagnostics", tracing::Level::DEBUG) {
+        for window in state.windows() {
+            debug!(target: "paneru::restore_diagnostics", event,
+                window_id = window.window_id, pid = window.pid, ratio = ?window.width_ratio);
         }
     }
 }

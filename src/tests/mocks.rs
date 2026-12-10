@@ -54,6 +54,9 @@ pub(crate) struct MockWindowData {
     pub(crate) vertical_padding: i32,
     pub(crate) child_role: bool,
     pub(crate) identity_failure: Option<MockIdentityAttribute>,
+    pub(crate) maximum_width: Option<i32>,
+    pub(crate) resize_right_edge: Option<i32>,
+    resize_requests: usize,
 }
 
 impl Default for MockWindowData {
@@ -75,6 +78,9 @@ impl Default for MockWindowData {
             vertical_padding: 0,
             child_role: false,
             identity_failure: None,
+            maximum_width: None,
+            resize_right_edge: None,
+            resize_requests: 0,
         }
     }
 }
@@ -345,6 +351,14 @@ impl MockState {
         }
     }
 
+    pub(crate) fn resize_requests(&self, id: WinID) -> usize {
+        self.inner
+            .force_read()
+            .windows
+            .get(&id)
+            .map_or(0, |window| window.resize_requests)
+    }
+
     #[allow(unused)]
     pub fn os_minimize_window(&self, id: WinID, minimized: bool) {
         let mut inner = self.inner.force_write();
@@ -503,7 +517,22 @@ impl MockState {
         mw.expect_resize().returning(move |size| {
             let mut inner = s.inner.force_write();
             if let Some(w) = inner.windows.get_mut(&id) {
-                w.frame.max = w.frame.min + size;
+                w.resize_requests += 1;
+                let width = w.maximum_width.map_or(size.x, |limit| size.x.min(limit));
+                let width = w
+                    .resize_right_edge
+                    .map_or(width, |edge| width.min(edge - w.frame.min.x));
+                w.frame.max = w.frame.min + size.with_x(width);
+            }
+        });
+
+        let s = self.clone();
+        mw.expect_restore_oversized_size().returning(move |size| {
+            let mut inner = s.inner.force_write();
+            if let Some(w) = inner.windows.get_mut(&id) {
+                w.resize_requests += 1;
+                let width = w.maximum_width.map_or(size.x, |limit| size.x.min(limit));
+                w.frame.max = w.frame.min + size.with_x(width);
             }
         });
 
@@ -707,14 +736,7 @@ impl MockState {
 
         let s = self.clone();
         wm.expect_is_fullscreen_space()
-            .returning(move |display_id| {
-                let inner = s.inner.force_read();
-                inner
-                    .displays
-                    .get(&display_id)
-                    .and_then(|display| display.workspaces.first())
-                    .is_some_and(|workspace_id| inner.fullscreen_spaces.contains(workspace_id))
-            });
+            .returning(move |id| s.inner.force_read().fullscreen_spaces.contains(&id));
 
         let s = self.clone();
         wm.expect_present_displays().returning(move || {
@@ -748,6 +770,14 @@ impl MockState {
                 Ok((windows, vec![]))
             });
 
+        let s = self.clone();
+        wm.expect_exclusive_window_space().returning(move |id| {
+            s.inner
+                .force_read()
+                .windows
+                .get(&id)
+                .map(|w| w.workspace_id)
+        });
         let s = self.clone();
         wm.expect_windows_in_workspace()
             .returning(move |workspace_id| {
@@ -785,7 +815,25 @@ impl MockState {
             .returning(move || Some(origin_to(s.inner.force_read().cursor_position)));
 
         wm.expect_get_associated_windows().return_const(vec![]);
-        wm.expect_find_window_at_point().return_const(Ok(0));
+        let s = self.clone();
+        wm.expect_find_window_at_point().returning(move |point| {
+            let inner = s.inner.force_read();
+            let point = crate::manager::origin_from(*point);
+            inner
+                .windows
+                .values()
+                .filter(|window| {
+                    window.visible && !window.minimized && window.frame.contains(point)
+                })
+                .min_by_key(|window| {
+                    let focused = inner.apps.get(&window.pid).is_some_and(|app| {
+                        app.is_frontmost && app.focused_window_id == Some(window.id)
+                    });
+                    (!focused, window.id)
+                })
+                .map(|window| window.id)
+                .ok_or(Error::InvalidWindow)
+        });
 
         wm
     }

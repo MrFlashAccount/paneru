@@ -62,6 +62,7 @@ pub mod workspace;
 #[allow(clippy::too_many_lines)]
 pub fn register_systems(app: &mut bevy::app::App) {
     app.init_resource::<persistence::PersistenceState>()
+        .init_resource::<restore::width::NativeResizeState>()
         .init_resource::<runtime::SyntheticEventPending>();
     let not_swiping = |scrolling: Query<&Scrolling, With<ActiveWorkspaceMarker>>,
                        overscroll: Query<(), With<EdgeOverscrollVisual>>| {
@@ -113,6 +114,25 @@ pub fn register_systems(app: &mut bevy::app::App) {
             .after(bevy::ecs::message::message_update_system),
     );
     app.add_systems(PreUpdate, systems::window_creation_event);
+    // Classify explicit resize input before Update consumes native geometry.
+    app.add_systems(
+        PreUpdate,
+        restore::width::accept_native_user_resize.after(systems::window_creation_event),
+    );
+    app.add_systems(
+        PostUpdate,
+        restore::width::retry_widths
+            .after(restore::retry_window_handoffs)
+            .before(systems::animate_resize_entities),
+    );
+    // Removal commands and strip cleanup must be visible before handing a
+    // saved slot to an already discovered replacement window.
+    app.add_systems(
+        PostUpdate,
+        restore::retry_window_handoffs
+            .before(systems::animate_resize_entities)
+            .before(persistence::track_dirty_state),
+    );
     app.add_systems(
         Update,
         (
@@ -371,10 +391,7 @@ pub struct Bounds(pub Size);
 #[derive(Component, Clone, Debug, Deref, DerefMut)]
 pub struct WidthRatio(pub f64);
 
-/// Marks a window entity that is currently on a native macOS fullscreen space.
-/// The window has been removed from its tiled position in the strip.
-/// `order` gives the sequence in which windows went fullscreen (0, 1, 2, …)
-/// so they can be navigated left-to-right in that order after the tiled strip.
+/// On a native fullscreen strip, remembers the home row and column of its window.
 #[derive(Clone, Component, Debug)]
 pub struct NativeFullscreenMarker {
     pub layout_strip: Entity,
