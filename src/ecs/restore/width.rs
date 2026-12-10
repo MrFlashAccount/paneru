@@ -164,21 +164,34 @@ pub(crate) fn accept_native_user_resize(
             let mut candidates =
                 windows
                     .iter()
-                    .filter(|(_, _, position, bounds, disposition, unmanaged)| {
-                        disposition.owns_geometry(*unmanaged)
-                            && near_horizontal_resize_edge(
-                                IRect::from_corners(position.0, position.0 + bounds.0),
-                                pointer,
-                            )
+                    .filter(|(_, window, position, bounds, disposition, unmanaged)| {
+                        if !disposition.owns_geometry(*unmanaged) {
+                            return false;
+                        }
+                        // Position and Bounds include both padding margins. Mouse events
+                        // use native screen coordinates, so compare to the unpadded frame.
+                        let padding =
+                            Size::new(window.horizontal_padding(), window.vertical_padding());
+                        let frame = IRect {
+                            min: position.0 + padding,
+                            max: position.0 + bounds.0 - padding,
+                        };
+                        !frame.is_empty() && near_horizontal_resize_edge(frame, pointer)
                     });
-            let Some((entity, window, _, bounds, _, _)) = candidates.next() else {
+            let Some(first) = candidates.next() else {
                 continue;
             };
-            let unique = candidates.next().is_none();
-            let hit = manager.find_window_at_point(point).ok();
-            if !unique || hit.is_some_and(|id| id != window.id()) {
+            let target = match manager.find_window_at_point(point) {
+                Ok(id) => std::iter::once(first)
+                    .chain(candidates)
+                    .find(|(_, w, ..)| w.id() == id),
+                // On an outside edge the OS may hit nothing. Geometry alone
+                // is sufficient only when a single restored edge qualifies.
+                Err(_) => candidates.next().is_none().then_some(first),
+            };
+            let Some((entity, _, _, bounds, _, _)) = target else {
                 continue;
-            }
+            };
             gesture.0 = Some(NativeResizeGesture {
                 entity,
                 initial_width: bounds.0.x,

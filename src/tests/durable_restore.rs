@@ -374,20 +374,28 @@ fn disabling_restore_stops_corrective_resizes_of_existing_windows() {
 
 #[test]
 fn a_real_native_edge_drag_replaces_restored_intent() {
-    assert_native_edge_drag(false);
+    assert_native_edge_drag(false, 0);
 }
 
 #[test]
 fn a_native_edge_drag_in_one_event_batch_replaces_restored_intent() {
-    assert_native_edge_drag(true);
+    assert_native_edge_drag(true, 0);
 }
 
-fn assert_native_edge_drag(one_batch: bool) {
+#[test]
+fn native_edge_drag_uses_the_visible_edge_of_a_padded_window() {
+    assert_native_edge_drag(false, 24);
+}
+
+fn assert_native_edge_drag(one_batch: bool, horizontal_padding: i32) {
     use crate::events::Event;
     use crate::platform::Modifiers;
     use objc2_core_foundation::CGPoint;
 
     let (mut harness, _) = replacement_harness(true);
+    harness
+        .mock_state
+        .update_window(99, |w| w.horizontal_padding = horizontal_padding);
     let entity = find_window_entity(99, harness.world());
     let position = harness
         .world()
@@ -395,7 +403,10 @@ fn assert_native_edge_drag(one_batch: bool) {
         .unwrap()
         .0;
     // The left edge stays inside the native window even when its width shrinks.
-    let point = CGPoint::new(f64::from(position.x + 1), f64::from(position.y + 100));
+    let point = CGPoint::new(
+        f64::from(position.x + horizontal_padding + 1),
+        f64::from(position.y + 100),
+    );
     harness.world().write_message(Event::MouseDown {
         point,
         modifiers: Modifiers::empty(),
@@ -422,6 +433,67 @@ fn assert_native_edge_drag(one_batch: bool) {
         save(&mut harness).windows().next().unwrap().width_ratio,
         Some(1.25)
     );
+}
+
+#[test]
+fn native_edge_drag_at_a_shared_boundary_resizes_only_the_hit_column() {
+    assert_shared_edge_drag(100, 0.75);
+}
+
+#[test]
+fn native_edge_drag_without_a_hit_does_not_guess_between_two_columns() {
+    // Just above the shared corner: inside both edge tolerances but
+    // outside both native windows.
+    assert_shared_edge_drag(-1, 0.5);
+}
+
+fn assert_shared_edge_drag(pointer_y_offset: i32, expected_right_ratio: f64) {
+    use crate::ecs::{Bounds, Position};
+    use crate::events::Event;
+    use crate::manager::{Origin, Size, origin_to};
+    use crate::platform::Modifiers;
+    let mut catalog = save(&mut with_catalog(2));
+    for window in catalog.windows_mut() {
+        window.width_ratio = Some(0.5);
+        window.strip_position_x = Some(0);
+    }
+    let mut harness = TestHarness::new().with_windows(2);
+    harness.world().insert_resource(catalog);
+    pump(&mut harness, 20);
+    let frame = |h: &mut TestHarness, id| {
+        let entity = find_window_entity(id, h.world());
+        let origin = h.world().get::<Position>(entity).unwrap().0;
+        IRect::from_corners(origin, origin + h.world().get::<Bounds>(entity).unwrap().0)
+    };
+    let left = frame(&mut harness, 0);
+    let right = frame(&mut harness, 1);
+    assert_eq!(left.max.x, right.min.x);
+    let down = right.min + Origin::new(1, pointer_y_offset);
+    harness.world().write_message(Event::MouseDown {
+        point: origin_to(down),
+        modifiers: Modifiers::empty(),
+    });
+    pump(&mut harness, 1);
+    harness.mock_state.os_resize_window(
+        1,
+        Size::new(crate::tests::TEST_DISPLAY_WIDTH * 3 / 4, right.height()),
+    );
+    harness.world().write_message(Event::MouseUp {
+        point: origin_to(down - Origin::new(256, 0)),
+        modifiers: Modifiers::empty(),
+    });
+    pump(&mut harness, 30);
+    let saved = save(&mut harness);
+    for (id, ratio) in [(0, 0.5), (1, expected_right_ratio)] {
+        assert_eq!(
+            saved
+                .windows()
+                .find(|w| w.window_id == id)
+                .unwrap()
+                .width_ratio,
+            Some(ratio)
+        );
+    }
 }
 
 #[test]
