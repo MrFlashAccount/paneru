@@ -46,6 +46,150 @@ fn assert_strip_membership(world: &mut World, window_id: i32, expected: bool) {
 }
 
 #[test]
+fn foreign_fullscreen_space_never_claims_the_previous_focused_window() {
+    let foreign = TEST_WORKSPACE_ID + 100;
+    TestHarness::new()
+        .with_windows(2)
+        .on_iteration(0, move |world, state| {
+            let focused = find_window_entity(0, world);
+            world.entity_mut(focused).insert(FocusedMarker);
+            state.activate_workspace(TEST_DISPLAY_ID, foreign, true);
+        })
+        .on_iteration(1, move |world, state| {
+            assert_home_pair(world);
+            let mut active = world.query_filtered::<&LayoutStrip, With<ActiveWorkspaceMarker>>();
+            let selected = active.single(world).unwrap();
+            assert_eq!(selected.id(), foreign);
+            assert!(selected.all_windows().is_empty());
+            state.activate_workspace(TEST_DISPLAY_ID, TEST_WORKSPACE_ID, false);
+        })
+        .on_iteration(2, |world, _| assert_home_pair(world))
+        .run(vec![
+            Event::Command {
+                command: Command::PrintState,
+            },
+            Event::SpaceChanged,
+            Event::SpaceChanged,
+        ]);
+}
+
+fn assert_home_pair(world: &mut World) {
+    let first = find_window_entity(0, world);
+    let second = find_window_entity(1, world);
+    let mut strips = world.query::<&LayoutStrip>();
+    let home = strips
+        .iter(world)
+        .find(|s| s.id() == TEST_WORKSPACE_ID && s.contains(second))
+        .unwrap();
+    assert_eq!(home.all_windows(), [first, second]);
+    assert_eq!(strips.iter(world).filter(|s| s.contains(first)).count(), 1);
+}
+
+#[test]
+fn native_fullscreen_return_recovers_original_column_before_space_destruction() {
+    let fullscreen = TEST_WORKSPACE_ID + 100;
+    TestHarness::new()
+        .with_windows(2)
+        .on_iteration(0, move |_, state| {
+            state.update_window(0, |w| {
+                w.workspace_id = fullscreen;
+                w.is_full_screen = true;
+            });
+            state.activate_workspace(TEST_DISPLAY_ID, fullscreen, true);
+        })
+        .on_iteration(1, move |world, state| {
+            let window = find_window_entity(0, world);
+            assert!(
+                world
+                    .query::<&LayoutStrip>()
+                    .iter(world)
+                    .any(|s| s.id() == fullscreen && s.is_fullscreen() && s.contains(window))
+            );
+            // Merely visiting home must not pull a still-fullscreen app back.
+            state.activate_workspace(TEST_DISPLAY_ID, TEST_WORKSPACE_ID, false);
+        })
+        .on_iteration(2, |world, state| {
+            let window = find_window_entity(0, world);
+            assert!(
+                world
+                    .query::<&LayoutStrip>()
+                    .iter(world)
+                    .any(|s| s.is_fullscreen() && s.contains(window))
+            );
+            // Native membership settles after the active-row notification.
+            state.update_window(0, |w| {
+                w.workspace_id = TEST_WORKSPACE_ID;
+                w.is_full_screen = false;
+            });
+        })
+        .on_iteration(3, |world, _| assert_home_pair(world))
+        .on_iteration(4, |world, _| assert_home_pair(world))
+        .run(vec![
+            Event::Command {
+                command: Command::PrintState,
+            },
+            Event::SpaceChanged,
+            Event::SpaceChanged,
+            Event::SpaceChanged,
+            Event::SpaceDestroyed {
+                space_id: fullscreen,
+            },
+        ]);
+}
+
+#[test]
+fn restored_fullscreen_without_home_marker_rejoins_the_only_occupied_home_row() {
+    let fullscreen = TEST_WORKSPACE_ID + 100;
+    TestHarness::new()
+        .with_windows(2)
+        .on_iteration(0, move |_, state| {
+            state.update_window(0, |w| w.workspace_id = fullscreen);
+            state.activate_workspace(TEST_DISPLAY_ID, fullscreen, true);
+        })
+        .on_iteration(1, |world, state| {
+            // Same layout as a pre-fix state file after restore: fullscreen column
+            // with no live home marker, sibling on row 1 and empty selected row 0.
+            let source = world
+                .query_filtered::<Entity, With<NativeFullscreenMarker>>()
+                .single(world)
+                .unwrap();
+            world.entity_mut(source).remove::<NativeFullscreenMarker>();
+            let (mut home, display) = world
+                .query::<(&mut LayoutStrip, &ChildOf)>()
+                .iter_mut(world)
+                .find(|(s, _)| s.id() == TEST_WORKSPACE_ID)
+                .unwrap();
+            home.virtual_index = 1;
+            let display = display.parent();
+            world.spawn((
+                LayoutStrip::new(TEST_WORKSPACE_ID, 0),
+                Position(Origin::ZERO),
+                ChildOf(display),
+                crate::ecs::SelectedVirtualMarker,
+            ));
+            state.update_window(0, |w| w.workspace_id = TEST_WORKSPACE_ID);
+            state.activate_workspace(TEST_DISPLAY_ID, TEST_WORKSPACE_ID, false);
+        })
+        .on_iteration(2, |world, _| {
+            let pair = [find_window_entity(0, world), find_window_entity(1, world)];
+            let mut rows = world.query::<&LayoutStrip>();
+            let home = rows
+                .iter(world)
+                .find(|s| s.id() == TEST_WORKSPACE_ID && s.virtual_index == 1)
+                .unwrap();
+            assert!(pair.iter().all(|e| home.contains(*e)));
+            assert_eq!(rows.iter(world).filter(|s| s.contains(pair[0])).count(), 1);
+        })
+        .run(vec![
+            Event::Command {
+                command: Command::PrintState,
+            },
+            Event::SpaceChanged,
+            Event::SpaceChanged,
+        ]);
+}
+
+#[test]
 fn native_fullscreen_transition_removes_window_from_original_strip_without_focus_marker() {
     const FULLSCREEN_WORKSPACE_ID: WorkspaceId = TEST_WORKSPACE_ID + 100;
 

@@ -93,9 +93,9 @@ impl InputEventMaskPolicy {
             mouse_move: config.focus_follows_mouse()
                 || config.horizontal_mouse_warp().is_some()
                 || mouse_resize,
-            // Click-to-reveal is enabled whenever some hidden fraction should
-            // force a managed window back into view.
-            mouse_buttons: config.window_hidden_ratio() < 1.0,
+            // Restoration also needs down/up to distinguish a real edge resize
+            // from an application's automatic startup geometry changes.
+            mouse_buttons: config.window_hidden_ratio() < 1.0 || config.restore_enabled(),
             // No ECS system consumes MouseDragged; subscribing only burns tap
             // callbacks during drags.
             mouse_drag: false,
@@ -687,9 +687,24 @@ fingers_count = 3
         let config = feature_config();
         let policy = InputEventMaskPolicy::from_config(&config);
         assert!(policy.mouse_move);
-        assert!(!policy.mouse_buttons);
+        assert!(
+            policy.mouse_buttons,
+            "restored widths need native resize intent"
+        );
         assert!(!policy.mouse_drag);
         assert!(policy.gesture);
+    }
+
+    #[test]
+    fn disabling_restore_and_click_reveal_removes_button_callbacks() {
+        let config = Config::try_from(
+            "[options]\nwindow_hidden_ratio = 1.0\n[restore]\nenabled = false\n[bindings]\n",
+        )
+        .unwrap();
+        let policy = InputEventMaskPolicy::from_config(&config);
+        assert!(!policy.mouse_buttons);
+        assert!(!policy.mouse_move);
+        assert!(!policy.mouse_drag);
     }
 
     #[test]

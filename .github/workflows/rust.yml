@@ -8,12 +8,11 @@ on:
 
 env:
   CARGO_TERM_COLOR: always
-  MACOSX_DEPLOYMENT_TARGET: "11.0"
 
 jobs:
   tests-lints:
     name: Tests/Lints
-    runs-on: macos-15
+    runs-on: macos-26
     steps:
       - uses: actions/checkout@v4
 
@@ -29,9 +28,9 @@ jobs:
             ~/.cargo/registry/cache
             ~/.cargo/git/db
             target
-          key: paneru-rust-v2-${{ runner.os }}-${{ runner.arch }}-${{ steps.rust_cache_key.outputs.version }}-${{ hashFiles('Cargo.lock') }}
+          key: paneru-rust-macos26-${{ runner.arch }}-${{ steps.rust_cache_key.outputs.version }}-${{ hashFiles('Cargo.lock') }}
           restore-keys: |
-            paneru-rust-v2-${{ runner.os }}-${{ runner.arch }}-${{ steps.rust_cache_key.outputs.version }}-
+            paneru-rust-macos26-${{ runner.arch }}-${{ steps.rust_cache_key.outputs.version }}-
 
       - name: Check formatting
         run: cargo fmt --all -- --check

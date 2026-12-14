@@ -1,5 +1,5 @@
 use bevy::app::{App, Plugin, PostUpdate, PreUpdate, Update};
-use bevy::ecs::change_detection::DetectChangesMut;
+use bevy::ecs::change_detection::{DetectChanges, DetectChangesMut, Ref};
 use bevy::ecs::component::Component;
 use bevy::ecs::entity::Entity;
 use bevy::ecs::hierarchy::ChildOf;
@@ -49,11 +49,12 @@ impl Plugin for WorkspaceEventsPlugin {
             (
                 renumber_virtual_indexes,
                 reap_empty_virtual_workspaces.run_if(reap_workspaces),
-                workspace_change_handler,
-                workspace_created_handler,
+                (workspace_created_handler, workspace_change_handler).chain(),
                 show_active_workspace,
                 handle_virtual_window_moves,
-                detect_moved_windows.run_if(not(resource_exists::<Initializing>)),
+                detect_moved_windows
+                    .after(workspace_change_handler)
+                    .run_if(not(resource_exists::<Initializing>)),
                 refresh_workspace_window_sizes,
                 find_orphaned_workspaces.after(crate::ecs::display::reconcile_displays),
             ),
@@ -77,39 +78,24 @@ pub(crate) struct PreviousStripPosition {
     pub focus: Option<Entity>,
 }
 
-fn fullscreen_window_in_strip(
+fn native_fullscreen_member(
     workspace_id: WorkspaceId,
-    strip: &LayoutStrip,
     windows: &Windows,
     window_manager: &WindowManager,
 ) -> Option<Entity> {
-    window_manager
-        .windows_in_workspace(workspace_id)
-        .ok()
-        .and_then(|window_ids| {
-            window_ids.into_iter().find_map(|window_id| {
-                windows
-                    .find_managed(window_id)
-                    .map(|(_, entity)| entity)
-                    .filter(|entity| strip.contains(*entity))
-            })
-        })
-        .or_else(|| {
-            windows.managed_iter().find_map(|(window, entity, _)| {
-                (strip.contains(entity) && window.is_full_screen()).then_some(entity)
-            })
-        })
-        .or_else(|| {
-            windows
-                .focused()
-                .map(|(_, entity)| entity)
-                .filter(|entity| strip.contains(*entity))
-        })
+    let ids = window_manager.windows_in_workspace(workspace_id).ok()?;
+    let mut members = ids.into_iter().filter_map(|id| {
+        let (_, entity) = windows.find_managed(id)?;
+        (window_manager.exclusive_window_space(id) == Some(workspace_id)).then_some(entity)
+    });
+    let member = members.next()?;
+    members.next().is_none().then_some(member)
 }
 
 #[allow(clippy::needless_pass_by_value)]
 #[instrument(level = Level::DEBUG, skip_all, fields(trigger))]
 fn workspace_change_handler(
+    _main_thread: NonSend<AxMainThread>,
     mut messages: MessageReader<Event>,
     windows: Windows,
     mut workspaces: Query<(
@@ -135,18 +121,9 @@ fn workspace_change_handler(
         return;
     };
 
-    let mut remove_from = None;
     let mut insert_into = None;
     for (strip, entity, active, selected) in &workspaces {
-        if active && strip.id() == workspace_id {
-            debug!("Workspace id {} already active", strip.id());
-            return;
-        }
-        if active && strip.id() != workspace_id {
-            debug!("Workspace id {} no longer active", strip.id());
-            remove_from = Some(entity);
-        }
-        if !active && strip.id() == workspace_id && selected {
+        if strip.id() == workspace_id && (active || selected) {
             debug!("Workspace id {} is active", strip.id());
             insert_into = Some(entity);
         }
@@ -161,33 +138,39 @@ fn workspace_change_handler(
             .map(|(_, entity, _, _)| entity);
     }
 
-    if insert_into.is_none()
-        && let Some(old_space) = remove_from
-        && window_manager.is_fullscreen_space(active_display.id())
-        && let Ok((mut old_strip, old_strip_entity, _, _)) = workspaces.get_mut(old_space)
-        && let Some(fullscreen_window) =
-            fullscreen_window_in_strip(workspace_id, &old_strip, &windows, &window_manager)
-        && let Ok(original_index) = old_strip.index_of(fullscreen_window)
-    {
-        debug!("workspace_change: space={workspace_id} fullscreen");
-
-        let fullscreen_marker = NativeFullscreenMarker {
-            layout_strip: old_strip_entity,
-            workspace_id: old_strip.id(),
-            index: original_index,
-        };
-        old_strip.remove(fullscreen_window);
-
-        let fullscreen_strip = LayoutStrip::fullscreen(workspace_id, fullscreen_window);
-        let entity = commands
-            .spawn((
-                Position(active_display.bounds().min),
-                fullscreen_marker,
-                fullscreen_strip,
-                ChildOf(display_entity),
-            ))
-            .id();
-        insert_into = Some(entity);
+    if window_manager.is_fullscreen_space(workspace_id) {
+        // A foreign fullscreen Space still needs an active row, but owns no
+        // managed window. Never infer that ownership from the previous focus.
+        let empty = insert_into.is_none_or(|e| workspaces.get(e).is_ok_and(|s| s.0.len() == 0));
+        if empty {
+            let owner = native_fullscreen_member(workspace_id, &windows, &window_manager).and_then(
+                |window| {
+                    let (mut home, entity, _, _) = workspaces.iter_mut().find(|(s, _, _, _)| {
+                        s.id() != workspace_id && !s.is_fullscreen() && s.contains(window)
+                    })?;
+                    let marker = NativeFullscreenMarker {
+                        layout_strip: entity,
+                        workspace_id: home.id(),
+                        index: home.index_of(window).ok()?,
+                    };
+                    home.remove(window);
+                    Some((LayoutStrip::fullscreen(workspace_id, window), marker))
+                },
+            );
+            let target = *insert_into.get_or_insert_with(|| {
+                commands
+                    .spawn_layout_strip(
+                        LayoutStrip::new(workspace_id, 0),
+                        active_display.bounds().min,
+                        display_entity,
+                        false,
+                    )
+                    .id()
+            });
+            if let Some((strip, marker)) = owner {
+                commands.entity(target).insert((strip, marker));
+            }
+        }
     }
 
     if let Some(into) = insert_into
@@ -201,17 +184,23 @@ fn workspace_change_handler(
 #[instrument(level = Level::DEBUG, skip_all, fields(trigger))]
 fn detect_moved_windows(
     _main_thread: NonSend<AxMainThread>,
-    activated_workspace: Single<Entity, Added<ActiveWorkspaceMarker>>,
+    active: Single<(Entity, Ref<ActiveWorkspaceMarker>)>,
+    mut events: MessageReader<Event>,
     windows: Windows,
-    mut workspaces: Query<(&mut LayoutStrip, Entity, Has<NativeFullscreenMarker>)>,
+    mut workspaces: Query<(&mut LayoutStrip, Entity, Option<&NativeFullscreenMarker>)>,
     apps: Query<&mut Application>,
     window_manager: Res<WindowManager>,
     config: Res<Config>,
     mut ignored_windows: Local<HashSet<WinID>>,
     mut commands: Commands,
 ) {
+    let space_changed = events.read().any(|e| matches!(e, Event::SpaceChanged));
+    let (activated_workspace, marker) = active.into_inner();
+    if !marker.is_added() && !space_changed {
+        return;
+    }
     let Ok(workspace_id) = workspaces
-        .get(*activated_workspace)
+        .get(activated_workspace)
         .map(|strip| strip.0.id())
     else {
         return;
@@ -252,9 +241,7 @@ fn detect_moved_windows(
             })
             .collect::<Vec<_>>();
         if retry_windows.is_empty() {
-            for id in unresolved_ids {
-                ignored_windows.insert(id);
-            }
+            ignored_windows.extend(unresolved_ids);
         } else {
             debug!(
                 "retrying unresolved windows: {}",
@@ -268,13 +255,39 @@ fn detect_moved_windows(
         }
     }
 
+    // Managed entry into a fullscreen Space is exclusively handled above.
+    // The discovery of previously unknown windows remains independent.
+    if moved_windows.is_empty() || window_manager.is_fullscreen_space(workspace_id) {
+        return;
+    }
     for entity in moved_windows {
-        if workspaces
-            .iter()
-            .any(|(strip, _, fullscreen)| fullscreen && strip.contains(entity))
-        {
-            // Do not relocate fullscreen windows, this will happen
-            // during the destructino of their workspace.
+        if let Some((source, home)) = workspaces.iter().find_map(|(strip, source, marker)| {
+            (strip.is_fullscreen() && strip.contains(entity)).then_some((source, marker.cloned()))
+        }) {
+            let Some(window) = windows.get(entity) else {
+                continue;
+            };
+            if window_manager.exclusive_window_space(window.id()) != Some(workspace_id) {
+                continue;
+            }
+            // Return can precede (or never receive) SpaceDestroyed. Consume
+            // the remembered slot once; a later destroy must not insert twice.
+            let (target, index) = fullscreen_return_slot(
+                &workspaces,
+                workspace_id,
+                activated_workspace,
+                home.as_ref(),
+            );
+            if let Ok([(mut old, _, _), (mut dest, _, _)]) =
+                workspaces.get_many_mut([source, target])
+            {
+                old.remove(entity);
+                dest.insert_at(index, entity);
+                commands
+                    .entity(source)
+                    .try_remove::<NativeFullscreenMarker>();
+                commands.reshuffle_around(entity);
+            }
             continue;
         }
 
@@ -284,7 +297,7 @@ fn detect_moved_windows(
             .find_map(|(strip, _, _)| strip.tab_group(entity))
             .unwrap_or_else(|| vec![entity]);
         for (mut strip, strip_entity, _) in &mut workspaces {
-            if strip_entity == *activated_workspace {
+            if strip_entity == activated_workspace {
                 strip.append_tab_group(&moving_entities);
             } else {
                 for moving_entity in &moving_entities {
@@ -293,6 +306,32 @@ fn detect_moved_windows(
             }
         }
     }
+}
+
+fn fullscreen_return_slot(
+    workspaces: &Query<(&mut LayoutStrip, Entity, Option<&NativeFullscreenMarker>)>,
+    workspace_id: WorkspaceId,
+    active: Entity,
+    home: Option<&NativeFullscreenMarker>,
+) -> (Entity, usize) {
+    if let Some(home) = home
+        && home.workspace_id == workspace_id
+        && workspaces
+            .get(home.layout_strip)
+            .is_ok_and(|s| s.0.id() == workspace_id)
+    {
+        return (home.layout_strip, home.index);
+    }
+    // Older persisted fullscreen rows carry no home marker. Preserve all
+    // existing column order; prefer the only occupied row to an empty row 0.
+    let mut occupied = workspaces
+        .iter()
+        .filter(|(s, _, _)| s.id() == workspace_id && !s.is_fullscreen() && s.len() > 0);
+    let target = occupied
+        .next()
+        .filter(|_| occupied.next().is_none())
+        .map_or(active, |s| s.1);
+    (target, workspaces.get(target).map_or(0, |s| s.0.len()))
 }
 
 #[allow(clippy::needless_pass_by_value)]

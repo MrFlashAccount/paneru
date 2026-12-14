@@ -200,6 +200,7 @@ impl ActiveDisplayMut<'_, '_> {
 #[derive(SystemParam)]
 #[allow(clippy::type_complexity)]
 pub struct Windows<'w, 's> {
+    restored_widths: Query<'w, 's, &'static super::restore::RestoredWidth>,
     all: Query<
         'w,
         's,
@@ -329,6 +330,14 @@ impl Windows<'_, '_> {
             .get(entity)
             .ok()
             .map(|(_, _, _, ratio, _, _)| ratio.0)
+    }
+
+    pub(crate) fn persisted_width_ratio(&self, entity: Entity) -> Option<f64> {
+        self.restored_widths
+            .get(entity)
+            .ok()
+            .map(super::restore::RestoredWidth::ratio)
+            .or_else(|| self.width_ratio(entity))
     }
 
     pub fn frame(&self, entity: Entity) -> Option<IRect> {

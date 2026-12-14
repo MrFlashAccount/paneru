@@ -5,6 +5,7 @@ const DEFAULT_SDK: &str = "MacOSX.sdk";
 
 #[allow(clippy::case_sensitive_file_extension_comparisons)]
 fn main() {
+    println!("cargo:rerun-if-env-changed=MACOSX_DEPLOYMENT_TARGET");
     let sdk_dir = "/Library/Developer/CommandLineTools/SDKs";
 
     let sdk_bases: Vec<String> = std::iter::once(format!("{sdk_dir}/{DEFAULT_SDK}"))

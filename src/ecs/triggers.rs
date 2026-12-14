@@ -630,6 +630,7 @@ pub(super) fn window_managed_trigger(
     mut workspaces: Query<(&mut LayoutStrip, Has<ActiveWorkspaceMarker>)>,
     previous_strips: Query<&PreviousManagedStrip>,
     dispositions: Query<&WindowDisposition>,
+    restoring: Query<(), With<super::restore::RestoringWindowPlacement>>,
     config: Res<Config>,
     initializing: Option<Res<Initializing>>,
     mut commands: Commands,
@@ -662,9 +663,10 @@ pub(super) fn window_managed_trigger(
         );
     }
 
-    // finish_setup handles the initial strip assignment during init, but the
-    // observer attachment above is still required for managed background apps.
-    if initializing.is_some() {
+    // Initialization and restoration own their strip placement. Attaching the
+    // observer above is still required, but inserting into the active strip
+    // here would duplicate a restored window and override its saved size.
+    if initializing.is_some() || restoring.contains(entity) {
         return;
     }
 
@@ -772,6 +774,8 @@ pub(super) fn window_destroyed_trigger(
             continue;
         };
         if window.role().is_ok() {
+            debug!(target: "paneru::restore_diagnostics", event = "destroy_ignored_live_window",
+                window_id = *window_id);
             debug!("Window still present, this was SLS workspace change.");
             continue;
         }
@@ -780,6 +784,8 @@ pub(super) fn window_destroyed_trigger(
             error!("Window {} has no parent!", window.id());
             continue;
         };
+        debug!(target: "paneru::restore_diagnostics", event = "window_destroyed",
+            window_id = *window_id, pid = app.pid(), ratio = ?windows.width_ratio(entity));
         let owns_other_managed = windows
             .managed_iter()
             .any(|(_, other, parent)| other != entity && parent.parent() == app_entity);
@@ -933,6 +939,9 @@ pub(super) fn spawn_window_trigger(
         let layout_position = LayoutPosition::default();
         let disposition =
             WindowProperties::new(&app, &window, &config).disposition(default_disposition.0);
+
+        debug!(target: "paneru::restore_diagnostics", event = "window_discovered",
+            window_id, pid, width = frame.width(), ratio = width_ratio.0, ?disposition);
 
         // Insert the window into the internal Bevy state.
         // This insertion triggers window attributes observer.
@@ -1249,6 +1258,10 @@ pub(super) fn window_resize_verifier(
 
         let actual_size = frame.size();
         let expected_size = bounds.0;
+
+        debug!(target: "paneru::restore_diagnostics", event = "resize_verified",
+            window_id = window.id(), pid = ?window.pid().ok(),
+            expected_width = expected_size.x, actual_width = actual_size.x);
 
         // note: macOS loves to make window sizes to even numbers, so we treat actual+1 as equal.
         let width_ord = fuzzy_equal(actual_size.x, expected_size.x);

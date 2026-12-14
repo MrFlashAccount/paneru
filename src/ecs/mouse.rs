@@ -329,7 +329,7 @@ fn mouse_resize_trigger(
         } else {
             frame.max.x += dx;
         }
-        commands.resize_entity(entity, frame.size());
+        super::restore::width::resize_from_user(&mut commands, entity, frame.size());
     }
 }
 

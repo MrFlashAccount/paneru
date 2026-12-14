@@ -826,6 +826,12 @@ fn resize_window(
     };
 
     let new_width = (next_ratio * f64::from(viewport.width())).round() as i32;
+    if let Some(window) = windows.get(entity) {
+        debug!(target: "paneru::restore_diagnostics", event = "user_width_requested",
+            window_id = window.id(), pid = ?window.pid().ok(),
+            previous_width = frame.width(), requested_width = new_width,
+            requested_ratio = next_ratio, display_width = viewport.width());
+    }
     let size = Size::new(new_width, frame.height());
 
     let origin = clamp_origin_to_viewport(
@@ -846,12 +852,16 @@ fn resize_window(
             if sibling != entity
                 && let Some(size) = windows.size(sibling)
             {
-                commands.resize_entity(sibling, size.with_x(new_width));
+                crate::ecs::restore::width::resize_from_user(
+                    &mut commands,
+                    sibling,
+                    size.with_x(new_width),
+                );
             }
         }
     }
 
-    commands.resize_entity(entity, size);
+    crate::ecs::restore::width::resize_from_user(&mut commands, entity, size);
     commands.reshuffle_around(entity);
 }
 
@@ -885,7 +895,7 @@ fn full_width_window(
         }
         let w = (marker.width_ratio * f64::from(viewport.width())).round() as i32;
         let bounds = active_display.actual_bounds(&config).size().with_x(w);
-        commands.resize_entity(entity, bounds);
+        crate::ecs::restore::width::resize_from_user(&mut commands, entity, bounds);
     } else {
         let strip = active_display.active_strip();
         if strip
@@ -901,7 +911,11 @@ fn full_width_window(
             entity_commands.try_insert(FullWidthMarker { width_ratio });
         }
         commands.reposition_entity(entity, Origin::new(viewport.min.x, viewport.min.y));
-        commands.resize_entity(entity, Size::new(viewport.width(), viewport.height()));
+        crate::ecs::restore::width::resize_from_user(
+            &mut commands,
+            entity,
+            Size::new(viewport.width(), viewport.height()),
+        );
         commands.reshuffle_around(entity);
     }
 }
@@ -968,6 +982,9 @@ fn manage_window(
         return;
     };
 
+    debug!(target: "paneru::restore_diagnostics", event = "user_managed_toggle",
+        window_id = target_window_id, previous_disposition = ?*disposition);
+
     match *disposition {
         WindowDisposition::Passthrough => {
             let frame = window.frame();
@@ -975,6 +992,8 @@ fn manage_window(
             if let Ok(mut entity_commands) = commands.get_entity(entity) {
                 entity_commands
                     .try_insert(PreManagedFrame(frame))
+                    .try_remove::<crate::ecs::restore::PendingWindowRestore>()
+                    .try_remove::<crate::ecs::restore::RestoredWidth>()
                     .try_remove::<Unmanaged>();
             }
             debug!("window {} ({entity}) is now managed", window.id());
@@ -990,6 +1009,8 @@ fn manage_window(
             if let Ok(mut entity_commands) = commands.get_entity(entity) {
                 entity_commands
                     .try_insert(Unmanaged::Passthrough)
+                    .try_remove::<crate::ecs::restore::PendingWindowRestore>()
+                    .try_remove::<crate::ecs::restore::RestoredWidth>()
                     .try_remove::<EnsureVisibleMarker>()
                     .try_remove::<ReshuffleAroundMarker>()
                     .try_remove::<RepositionMarker>()
@@ -1095,6 +1116,11 @@ fn to_next_display(
             .find(|(strip, _)| strip.id() == target_space_id)
     {
         target_strip.append(entity);
+        // This command preserves physical width on the destination display;
+        // its previous display-relative restore target no longer applies.
+        commands
+            .entity(entity)
+            .remove::<crate::ecs::restore::RestoredWidth>();
         commands.reshuffle_around(entity);
 
         // Add a delayed refresh of the window size - because the otehr display can have different bounds.
@@ -1269,7 +1295,11 @@ fn balance_strip(
             }
 
             if let Some(size) = windows.size(entity) {
-                commands.resize_entity(entity, size.with_x(focused_width));
+                crate::ecs::restore::width::resize_from_user(
+                    &mut commands,
+                    entity,
+                    size.with_x(focused_width),
+                );
             }
         }
     }
@@ -1348,7 +1378,19 @@ pub fn stack_windows_handler(
         }
         let strip = active_display.active_strip();
         if *stack {
+            let changes_column = strip.index_of(entity).is_ok_and(|index| index > 0);
             _ = strip.stack(entity);
+            if changes_column
+                && let Ok(index) = strip.index_of(entity)
+                && let Ok(column) = strip.get(index)
+            {
+                // Joining columns explicitly chooses their shared width.
+                for sibling in column.window_iter() {
+                    commands
+                        .entity(sibling)
+                        .remove::<crate::ecs::restore::RestoredWidth>();
+                }
+            }
         } else {
             _ = strip.unstack(entity);
         }

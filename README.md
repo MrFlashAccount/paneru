@@ -30,7 +30,7 @@ Paneru has no Dock icon or main window. Daily controls live in the menu bar, wit
 2. Open the DMG and drag `Paneru.app` to `/Applications`.
 3. Open Paneru. It will appear in the menu bar.
 
-The downloadable app requires an Apple Silicon Mac and targets macOS 11 or later. **Launch at Login** requires macOS 13 or later.
+The downloadable app requires an Apple Silicon Mac running macOS 26 or later.
 
 Current releases are ad-hoc signed and not Apple-notarized, so macOS may warn on first launch. Control-click `Paneru.app` in Applications and choose **Open**. See [Troubleshooting](#troubleshooting) if it is still blocked.
 
@@ -94,7 +94,7 @@ Use the [Configuration Guide](./CONFIGURATION.md) to change width presets, scrol
 
 Paneru checks its signed Sparkle update feed automatically. Choose **Check for Updates…** in the menu bar to check immediately.
 
-On macOS 13 or later, **Launch at Login** registers the installed app through macOS. If approval is required, Paneru opens **System Settings → General → Login Items**.
+**Launch at Login** registers the installed app through macOS. If approval is required, Paneru opens **System Settings → General → Login Items**.
 
 Because current releases do not use a stable Developer ID signature, macOS may require Accessibility approval again after an update. Removing the stale Accessibility entry and adding the installed app again repairs that state.
 

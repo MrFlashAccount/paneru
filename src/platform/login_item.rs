@@ -28,10 +28,9 @@ pub(crate) fn status() -> LoginItemStatus {
 
 pub(crate) fn toggle() -> Result<LoginItemAction, String> {
     match status() {
-        LoginItemStatus::Unavailable => Err(
-            "Launch at Login requires macOS 13 or later and an installed Paneru.app bundle."
-                .to_owned(),
-        ),
+        LoginItemStatus::Unavailable => {
+            Err("Launch at Login requires an installed Paneru.app bundle.".to_owned())
+        }
         LoginItemStatus::Enabled => {
             let service = unsafe { SMAppService::mainAppService() };
             unsafe { service.unregisterAndReturnError() }

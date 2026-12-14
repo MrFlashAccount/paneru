@@ -211,7 +211,7 @@ impl SavedWindow {
             identifier,
             role,
             subrole,
-            width_ratio: windows.width_ratio(entity),
+            width_ratio: windows.persisted_width_ratio(entity),
             strip_position_x,
         })
     }

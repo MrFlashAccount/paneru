@@ -119,8 +119,8 @@ pub trait WindowManagerApi: Send + Sync {
     ///
     /// `Ok(u64)` with the space ID if successful, otherwise `Err(Error)`.
     fn active_display_space(&self, display_id: CGDirectDisplayID) -> Result<WorkspaceId>;
-    /// Returns `true` if the current space on the given display is a native fullscreen space.
-    fn is_fullscreen_space(&self, display_id: CGDirectDisplayID) -> bool;
+    /// Query this Space, not the current Space (which may already have changed).
+    fn is_fullscreen_space(&self, space_id: WorkspaceId) -> bool;
     /// Centers the mouse cursor on a given window within its display bounds if it's not already within the window.
     ///
     /// # Arguments
@@ -165,6 +165,8 @@ pub trait WindowManagerApi: Send + Sync {
     ///
     /// `Ok(Vec<WinID>)` containing the list of window IDs, otherwise `Err(Error)`.
     fn windows_in_workspace(&self, space_id: WorkspaceId) -> Result<Vec<WinID>>;
+    /// Returns no owner for sticky, transitioning, or unavailable windows.
+    fn exclusive_window_space(&self, window_id: WinID) -> Option<WorkspaceId>;
 
     /// Sends an `Event::Exit` to the event loop, signaling the application to quit.
     ///
@@ -390,9 +392,8 @@ impl WindowManagerApi for WindowManagerOS {
         })
     }
 
-    fn is_fullscreen_space(&self, display_id: CGDirectDisplayID) -> bool {
-        self.active_display_space(display_id)
-            .is_ok_and(|space_id| unsafe { SLSSpaceGetType(self.main_cid, space_id) } == 4)
+    fn is_fullscreen_space(&self, space_id: WorkspaceId) -> bool {
+        unsafe { SLSSpaceGetType(self.main_cid, space_id) == 4 }
     }
 
     /// Centers the mouse cursor on the window if it's not already within the window's bounds.
@@ -505,6 +506,19 @@ impl WindowManagerApi for WindowManagerOS {
     /// Returns a list of windows in a given workspace.
     fn windows_in_workspace(&self, space_id: WorkspaceId) -> Result<Vec<WinID>> {
         space_window_list_for_connection(self.main_cid, &[space_id], None, true)
+    }
+
+    fn exclusive_window_space(&self, window_id: WinID) -> Option<WorkspaceId> {
+        let windows = create_array(&[window_id], CFNumberType::SInt32Type).ok()?;
+        // All Spaces, including inactive ones. Visibility alone is not ownership.
+        let ptr = NonNull::new(unsafe {
+            skylight::SLSCopySpacesForWindows(self.main_cid, 7, &raw const *windows)
+        })?;
+        let spaces = unsafe { CFRetained::from_raw(ptr) };
+        if spaces.len() != 1 {
+            return None;
+        }
+        spaces.iter().next()?.as_i64()?.try_into().ok()
     }
 
     fn quit(&self) -> Result<()> {

@@ -61,8 +61,7 @@ impl DisplayFramePacer {
     }
 
     pub(super) fn arm(&mut self, display_id: CGDirectDisplayID) -> bool {
-        // NSScreen display links are the non-deprecated macOS API starting in
-        // macOS 14. Keep the existing timer pacing for our macOS 11-13 support.
+        // NSScreen display links were introduced in macOS 14.
         if macos_major_version() < 14 {
             return false;
         }

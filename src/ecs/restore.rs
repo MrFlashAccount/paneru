@@ -1,8 +1,10 @@
 use std::collections::{HashMap, HashSet};
 use std::time::{Duration, Instant};
 
+use bevy::ecs::component::Component;
 use bevy::ecs::entity::Entity;
 use bevy::ecs::hierarchy::ChildOf;
+use bevy::ecs::lifecycle::RemovedComponents;
 use bevy::ecs::observer::On;
 use bevy::ecs::query::Has;
 use bevy::ecs::resource::Resource;
@@ -25,6 +27,41 @@ use crate::manager::{Application, Display, Window};
 use crate::platform::{Pid, WinID, WorkspaceId};
 
 mod catalog_merge;
+pub(crate) mod width;
+pub(crate) use width::RestoredWidth;
+
+/// A newly discovered window cannot take a slot while its native owner lives.
+/// Keep only that candidate, not an app-wide opt-in or a periodic rescan.
+#[derive(Component)]
+pub(crate) struct PendingWindowRestore {
+    owner: Entity,
+}
+
+/// Only the restore transaction owns placement while it rebuilds saved strips.
+#[derive(Component)]
+pub(super) struct RestoringWindowPlacement;
+
+pub(super) fn retry_window_handoffs(
+    mut removed: RemovedComponents<Window>,
+    pending: Query<(&Window, &PendingWindowRestore)>,
+    windows: Query<&Window>,
+    mut commands: Commands,
+) {
+    if removed.read().count() == 0 {
+        return;
+    }
+    // Recheck all *pending* candidates after a removal: an earlier ambiguous
+    // replacement can become unique when one of its siblings closes, too.
+    let ready = pending
+        .iter()
+        .filter(|(_, pending)| windows.get(pending.owner).is_err())
+        .map(|(window, _)| window.id())
+        .collect::<Vec<_>>();
+    if !ready.is_empty() {
+        debug!(target: "paneru::restore_diagnostics", event = "handoff_retry", window_ids = ?ready);
+        commands.trigger(RestoreWindowState::for_added_windows(ready));
+    }
+}
 
 #[derive(Debug, Resource)]
 pub(crate) struct SessionRestore {
@@ -76,7 +113,9 @@ impl SessionRestore {
     }
 
     pub(crate) fn reconcile_persisted_state(&mut self, live: PaneruState) -> PaneruState {
-        self.state = catalog_merge::merge(&self.state, live);
+        let merged = catalog_merge::merge(&self.state, live);
+        log_catalog_changes(&self.state, &merged);
+        self.state = merged;
         self.saved_hard_keys = saved_hard_match_keys(&self.state);
         self.state.clone()
     }
@@ -120,6 +159,25 @@ impl SessionRestore {
     #[cfg(test)]
     pub(crate) fn expire_now(&mut self) {
         self.deadline = Instant::now();
+    }
+}
+
+fn log_catalog_changes(previous: &PaneruState, next: &PaneruState) {
+    if !tracing::enabled!(target: "paneru::restore_diagnostics", Level::DEBUG) {
+        return;
+    }
+    let updates = persisted_window_updates(previous, next);
+    for saved in previous.windows() {
+        if let Some(current) = updates.get(&saved.hard_key())
+            && (saved.window_id != current.window_id
+                || saved.pid != current.pid
+                || saved.width_ratio != current.width_ratio)
+        {
+            debug!(target: "paneru::restore_diagnostics", event = "catalog_updated",
+                previous_window_id = saved.window_id, previous_pid = saved.pid,
+                window_id = current.window_id, pid = current.pid,
+                previous_ratio = ?saved.width_ratio, ratio = ?current.width_ratio);
+        }
     }
 }
 
@@ -220,6 +278,7 @@ pub(crate) struct RestorePlan {
     pub ignored_missing_windows: usize,
     pub skipped_ambiguous_matches: usize,
     pub geometry: HashMap<Entity, SavedGeometry>,
+    matched_slots: HashMap<Entity, WindowHardMatchKey>,
 }
 
 pub(crate) struct RestorePlanner<'a> {
@@ -341,14 +400,7 @@ impl<'a> RestorePlanner<'a> {
             !plan.consumed_entities.contains(&window.entity)
                 && saved.hard_match(window.window_id, window.pid, &window.bundle_id)
         }) {
-            plan.consumed_entities.insert(window.entity);
-            plan.geometry.insert(
-                window.entity,
-                SavedGeometry {
-                    width_ratio: saved.width_ratio,
-                },
-            );
-            return Some(window.entity);
+            return Some(consume_window_match(saved, window, plan));
         }
 
         let fallback_matches = current
@@ -438,6 +490,7 @@ fn consume_window_match(
     plan: &mut RestorePlan,
 ) -> Entity {
     plan.consumed_entities.insert(window.entity);
+    plan.matched_slots.insert(window.entity, saved.hard_key());
     plan.geometry.insert(
         window.entity,
         SavedGeometry {
@@ -720,6 +773,10 @@ pub(super) fn restore_window_state(
     let current = current_window_identities(&windows, &apps, restoration, &config);
     let mut plan = RestorePlanner::new(restoration).plan(&current);
 
+    if let Some(added) = trigger.event().added_window_ids() {
+        remember_blocked_replacements(added, &current, restoration, &plan, &windows, &mut commands);
+    }
+
     if let Some(added_window_ids) = trigger.event().added_window_ids()
         && !current.iter().any(|window| {
             added_window_ids.contains(&window.window_id)
@@ -730,6 +787,8 @@ pub(super) fn restore_window_state(
             ?added_window_ids,
             "new windows do not match the durable restore catalog"
         );
+        debug!(target: "paneru::restore_diagnostics", event = "restore_no_match",
+            window_ids = ?added_window_ids, ambiguous = plan.skipped_ambiguous_matches);
         return;
     }
 
@@ -787,7 +846,13 @@ pub(super) fn restore_window_state(
             strip.remove(*entity);
         }
 
-        if had_consumed_window && strip.all_windows().is_empty() {
+        let replaces_empty_slot = plan.strips.iter().any(|planned| {
+            planned.workspace_id == strip.id() && planned.virtual_index == strip.virtual_index
+        });
+        // A closed last window can leave an empty active strip behind. Replace
+        // that same saved row instead of creating a duplicate virtual index
+        // that the workspace repair system would move to another row.
+        if strip.all_windows().is_empty() && (had_consumed_window || replaces_empty_slot) {
             emptied_existing_strips.insert(entity);
         }
     }
@@ -804,7 +869,12 @@ pub(super) fn restore_window_state(
             // ownership invariant as a freshly managed window. Without this,
             // a stale passthrough disposition can reappear on deminimize/show.
             entity_commands
-                .try_insert((WindowDisposition::Managed, RestoredWindowMarker))
+                .try_insert((
+                    WindowDisposition::Managed,
+                    RestoredWindowMarker,
+                    RestoringWindowPlacement,
+                ))
+                .try_remove::<PendingWindowRestore>()
                 .try_remove::<Unmanaged>();
         }
     }
@@ -877,6 +947,22 @@ pub(super) fn restore_window_state(
                 && width_ratio > 0.0
                 && let Some(size) = windows.size(entity)
             {
+                if let Some(window) = windows.get(entity) {
+                    if trigger
+                        .event()
+                        .added_window_ids()
+                        .is_none_or(|added| added.contains(&window.id()))
+                    {
+                        commands
+                            .entity(entity)
+                            .insert(RestoredWidth::new(width_ratio));
+                    }
+                    let display_width = display.bounds().width();
+                    debug!(target: "paneru::restore_diagnostics", event = "restore_width_requested",
+                        window_id = window.id(), pid = ?window.pid().ok(),
+                        previous_width = size.x, requested_ratio = width_ratio,
+                        display_width);
+                }
                 commands.resize_entity(
                     entity,
                     crate::manager::Size::new(
@@ -888,6 +974,12 @@ pub(super) fn restore_window_state(
         }
     }
 
+    for entity in &plan.consumed_entities {
+        commands
+            .entity(*entity)
+            .remove::<RestoringWindowPlacement>();
+    }
+
     info!(
         "Session restore applied: matched={}, strips={}, missing={}, ambiguous={}",
         plan.consumed_entities.len(),
@@ -895,6 +987,58 @@ pub(super) fn restore_window_state(
         plan.ignored_missing_windows,
         plan.skipped_ambiguous_matches
     );
+}
+
+fn remember_blocked_replacements(
+    added: &[WinID],
+    current: &[CurrentWindowIdentity],
+    state: &PaneruState,
+    plan: &RestorePlan,
+    windows: &Windows,
+    commands: &mut Commands,
+) {
+    // An earlier replacement may already own the slot but still have the old
+    // catalog ID until the debounced save. Resolve owners without competing
+    // passthrough candidates, then keep the normal ambiguity rules on retry.
+    let managed = current
+        .iter()
+        // Newly spawned passthrough windows do not receive Unmanaged until
+        // apply_window_positions. They are never existing slot owners here.
+        .filter(|window| !added.contains(&window.window_id) && windows.is_managed(window.entity))
+        .cloned()
+        .collect::<Vec<_>>();
+    let owner_plan = RestorePlanner::new(state).plan(&managed);
+    for candidate in current.iter().filter(|window| {
+        added.contains(&window.window_id) && !plan.consumed_entities.contains(&window.entity)
+    }) {
+        let mut exact = state
+            .windows()
+            .filter(|saved| saved.fallback_match(candidate));
+        let slot = match exact.next() {
+            Some(slot) if exact.next().is_none() => Some(slot),
+            Some(_) => None,
+            None => only_saved_window(
+                state
+                    .windows()
+                    .filter(|saved| saved.compatible_fallback_match(candidate)),
+            ),
+        };
+        let Some(slot) = slot else { continue };
+        let key = slot.hard_key();
+        let Some((&owner, _)) = owner_plan
+            .matched_slots
+            .iter()
+            .find(|(_, saved)| **saved == key)
+        else {
+            continue;
+        };
+        commands
+            .entity(candidate.entity)
+            .insert(PendingWindowRestore { owner });
+        debug!(target: "paneru::restore_diagnostics", event = "handoff_waiting",
+            window_id = candidate.window_id, pid = candidate.pid,
+            owner_window_id = ?windows.get(owner).map(|window| window.id()), saved_ratio = ?slot.width_ratio);
+    }
 }
 
 fn planned_column_entities(column: &PlannedColumn) -> Box<dyn Iterator<Item = Entity> + '_> {
