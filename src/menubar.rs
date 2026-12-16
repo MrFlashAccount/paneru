@@ -18,7 +18,7 @@ use objc2_app_kit::{
 use objc2_foundation::{NSData, NSObject, NSObjectProtocol, NSSize, NSString};
 use tracing::warn;
 
-use crate::accessibility_prompt::{AccessibilitySetupAction, show_accessibility_setup};
+use crate::accessibility_prompt::{self, AccessReason, AccessibilitySetupAction};
 use crate::commands::{
     Command, Direction, Operation, bind_window_command_target, set_last_focused_window_target,
 };
@@ -26,7 +26,7 @@ use crate::config::Config;
 use crate::ecs::layout::LayoutStrip;
 use crate::ecs::{ActiveWorkspaceMarker, FocusedMarker, Unmanaged, WidthRatio, WindowDisposition};
 use crate::events::{Event, EventSender};
-use crate::manager::{Window, request_ax_privilege};
+use crate::manager::Window;
 use crate::platform::Modifiers;
 use crate::platform::login_item::{self, LoginItemStatus};
 use crate::updater::SparkleUpdater;
@@ -79,25 +79,15 @@ define_class!(
 
         #[unsafe(method(openAccessibilitySettings:))]
         fn open_accessibility_settings(&self, _: &NSMenuItem) {
-            if let Err(error) = std::process::Command::new("/usr/bin/open")
-                .arg("x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility")
-                .spawn()
-            {
-                warn!(%error, "unable to open Accessibility settings");
-            }
+            self.request_settings();
         }
 
         #[unsafe(method(showAccessibilityInstructions:))]
         fn show_accessibility_instructions(&self, _: &NSMenuItem) {
-            let Some(main_thread_marker) = MainThreadMarker::new() else {
-                warn!("unable to show Accessibility instructions outside the main thread");
-                return;
-            };
-
-            if show_accessibility_setup(main_thread_marker)
-                == AccessibilitySetupAction::Continue
+            if accessibility_prompt::show_accessibility_setup(self.mtm())
+                == AccessibilitySetupAction::OpenSettings
             {
-                request_ax_privilege();
+                self.request_settings();
             }
         }
 
@@ -128,6 +118,12 @@ define_class!(
 );
 
 impl MenuActionTarget {
+    fn request_settings(&self) {
+        if let Err(error) = self.ivars().events.send(Event::OpenAccessibilitySettings) {
+            warn!(%error, "unable to open Accessibility settings");
+        }
+    }
+
     fn new(mtm: MainThreadMarker, events: EventSender) -> Retained<Self> {
         let this = Self::alloc(mtm).set_ivars(MenuActionTargetIvars {
             events,
@@ -196,7 +192,7 @@ pub struct MenuBarManager {
     manage_item: Option<Retained<NSMenuItem>>,
     configured_widths: Vec<i32>,
     configured_shortcuts: MenuShortcuts,
-    current_status: Option<(StatusIconState, String)>,
+    current_status: Option<StatusIconState>,
     status_icons: Option<StatusIcons>,
     publication: MenuPublicationGate,
     updater: Option<SparkleUpdater>,
@@ -208,16 +204,18 @@ enum StatusIconState {
     Managed,
     Unmanaged,
     NoWindow,
+    AccessibilityRequired,
 }
 
 struct StatusIcons {
     managed: Retained<NSImage>,
     unmanaged: Retained<NSImage>,
     no_window: Retained<NSImage>,
+    paused: Retained<NSImage>,
 }
 
 impl StatusIcons {
-    fn load() -> Option<Self> {
+    fn load(mtm: MainThreadMarker) -> Option<Self> {
         Some(Self {
             managed: load_template_image(
                 include_bytes!("../assets/icons/StatusManagedTemplate.pdf"),
@@ -231,6 +229,7 @@ impl StatusIcons {
                 include_bytes!("../assets/icons/StatusNoWindowTemplate.pdf"),
                 "No manageable window selected",
             )?,
+            paused: accessibility_prompt::paused_icon(mtm),
         })
     }
 
@@ -239,6 +238,7 @@ impl StatusIcons {
             StatusIconState::Managed => &self.managed,
             StatusIconState::Unmanaged => &self.unmanaged,
             StatusIconState::NoWindow => &self.no_window,
+            StatusIconState::AccessibilityRequired => &self.paused,
         }
     }
 }
@@ -270,6 +270,9 @@ fn status_tooltip(state: StatusIconState) -> &'static str {
         StatusIconState::Managed => "Paneru — Selected window is managed",
         StatusIconState::Unmanaged => "Paneru — Selected window is not managed",
         StatusIconState::NoWindow => "Paneru — No manageable window selected",
+        StatusIconState::AccessibilityRequired => {
+            "Paneru — Window management paused. Allow Accessibility access to resume."
+        }
     }
 }
 
@@ -340,7 +343,7 @@ impl MenuBarManager {
         let status_item = status_bar.statusItemWithLength(NSSquareStatusItemLength);
         let menu = NSMenu::new(mtm);
         let action_target = MenuActionTarget::new(mtm, events.clone());
-        let status_icons = StatusIcons::load();
+        let status_icons = StatusIcons::load(mtm);
         if status_icons.is_none() {
             warn!("unable to load embedded menu bar icons; falling back to a text label");
         }
@@ -348,9 +351,8 @@ impl MenuBarManager {
         menu.setAutoenablesItems(false);
         menu.setDelegate(Some(ProtocolObject::from_ref(&*action_target)));
         status_item.setMenu(Some(&menu));
-        // Keep the status item unclickable until the first ECS snapshot has
-        // built and enabled every menu item. This makes the first native open
-        // synchronous with initialized content rather than an async refresh.
+        // Either the permission screen or the first window snapshot can be
+        // ready first. Never publish an empty native menu.
         status_item.setVisible(false);
 
         Self {
@@ -372,42 +374,45 @@ impl MenuBarManager {
         }
     }
 
-    pub fn new_accessibility_required(mtm: MainThreadMarker, events: EventSender) -> Self {
-        let mut manager = Self::new(mtm, events);
-        manager.rebuild_accessibility_menu();
-        manager.show_status(
-            StatusIconState::NoWindow,
-            "Paneru — Accessibility access required",
-        );
-        manager
+    fn clear_menu(&mut self) {
+        self.menu.removeAllItems();
+        self.width_items.clear();
+        self.managed_window_items.clear();
+        self.manage_item = None;
+        self.check_for_updates_item = None;
     }
 
-    fn rebuild_accessibility_menu(&mut self) {
-        self.menu.removeAllItems();
+    pub fn show_accessibility_required(&mut self, reason: AccessReason) {
+        self.clear_menu();
 
-        let status = self.add_item("Paneru — Accessibility Required", None, None);
+        let status = self.add_item("Paneru is paused", None, None);
+        status.setView(Some(&accessibility_prompt::menu_header(self.mtm, reason)));
         status.setEnabled(false);
 
-        let hint = self.add_item("Grant access; Paneru will start automatically", None, None);
-        hint.setEnabled(false);
-
         self.menu.addItem(&NSMenuItem::separatorItem(self.mtm));
-        self.add_item(
-            "Show Setup Instructions…",
-            Some(sel!(showAccessibilityInstructions:)),
-            None,
-        );
-        self.add_item(
-            "Open Accessibility Settings…",
-            Some(sel!(openAccessibilitySettings:)),
-            None,
-        );
-
+        for (title, action, symbol) in [
+            (
+                "Open Accessibility Settings…",
+                sel!(openAccessibilitySettings:),
+                "accessibility",
+            ),
+            (
+                "Troubleshooting…",
+                sel!(showAccessibilityInstructions:),
+                "questionmark.circle",
+            ),
+        ] {
+            let item = self.add_item(title, Some(action), None);
+            let image = NSImage::imageWithSystemSymbolName_accessibilityDescription(
+                &NSString::from_str(symbol),
+                None,
+            );
+            item.setImage(image.as_deref());
+        }
         self.menu.addItem(&NSMenuItem::separatorItem(self.mtm));
-        self.add_launch_at_login_item();
-
-        self.menu.addItem(&NSMenuItem::separatorItem(self.mtm));
-        self.add_item("Quit Paneru", Some(sel!(quitPaneru:)), None);
+        self.add_app_actions(None);
+        self.refresh_updater();
+        self.show_status(StatusIconState::AccessibilityRequired);
     }
 
     fn update(
@@ -418,7 +423,10 @@ impl MenuBarManager {
         shortcuts: &MenuShortcuts,
     ) {
         let widths = normalized_width_percentages(preset_widths);
-        if self.configured_widths != widths || self.configured_shortcuts != *shortcuts {
+        if self.manage_item.is_none()
+            || self.configured_widths != widths
+            || self.configured_shortcuts != *shortcuts
+        {
             self.rebuild_menu(&widths, shortcuts);
         }
 
@@ -429,6 +437,20 @@ impl MenuBarManager {
         if let Some(manage_item) = &self.manage_item {
             manage_item.setEnabled(enablement.toggle_managed);
         }
+        self.refresh_updater();
+        for (percentage, item) in &self.width_items {
+            let selected = focused_width_ratio
+                .is_some_and(|ratio| (ratio.mul_add(100.0, -f64::from(*percentage))).abs() < 1.0);
+            item.setState(if selected {
+                NSControlStateValueOn
+            } else {
+                NSControlStateValueOff
+            });
+        }
+        self.show_status(status_icon_state(has_focused_window, focused_width_ratio));
+    }
+
+    pub fn refresh_updater(&self) {
         if let Some(item) = &self.check_for_updates_item {
             let status = self.updater.as_ref().map(SparkleUpdater::status);
             let title = match status.as_ref() {
@@ -448,29 +470,10 @@ impl MenuBarManager {
                     .is_some_and(SparkleUpdater::can_check_for_updates),
             );
         }
-        for (percentage, item) in &self.width_items {
-            let selected = focused_width_ratio
-                .is_some_and(|ratio| (ratio.mul_add(100.0, -f64::from(*percentage))).abs() < 1.0);
-            item.setState(if selected {
-                NSControlStateValueOn
-            } else {
-                NSControlStateValueOff
-            });
-        }
-
-        let state = status_icon_state(has_focused_window, focused_width_ratio);
-        self.show_status(state, status_tooltip(state));
-        if self.publication.publish_after_update() {
-            self.status_item.setVisible(true);
-        }
     }
 
     fn rebuild_menu(&mut self, widths: &[i32], shortcuts: &MenuShortcuts) {
-        self.menu.removeAllItems();
-        self.width_items.clear();
-        self.managed_window_items.clear();
-        self.manage_item = None;
-        self.check_for_updates_item = None;
+        self.clear_menu();
 
         let status = self.add_item("Paneru — Running", None, None);
         status.setEnabled(false);
@@ -516,32 +519,26 @@ impl MenuBarManager {
         self.manage_item = Some(manage);
 
         self.menu.addItem(&NSMenuItem::separatorItem(self.mtm));
+        self.add_app_actions(shortcuts.quit.as_ref());
+        self.configured_widths = widths.to_vec();
+        self.configured_shortcuts = shortcuts.clone();
+    }
+
+    fn add_app_actions(&mut self, quit_shortcut: Option<&MenuShortcut>) {
         let check_for_updates =
             self.add_item("Check for Updates…", Some(sel!(checkForUpdates:)), None);
         if let Some(updater) = &self.updater {
             unsafe { check_for_updates.setTarget(Some(updater.controller_target())) };
-            check_for_updates.setEnabled(updater.can_check_for_updates());
         } else {
             unsafe { check_for_updates.setTarget(None) };
             check_for_updates.setEnabled(false);
         }
         self.check_for_updates_item = Some(check_for_updates);
 
-        self.add_launch_at_login_item();
-
-        self.add_item(
-            "Quit Paneru",
-            Some(sel!(quitPaneru:)),
-            shortcuts.quit.as_ref(),
-        );
-        self.configured_widths = widths.to_vec();
-        self.configured_shortcuts = shortcuts.clone();
-    }
-
-    fn add_launch_at_login_item(&self) -> Retained<NSMenuItem> {
         let item = self.add_item("Launch at Login", Some(sel!(toggleLaunchAtLogin:)), None);
-        self.action_target.set_launch_at_login_item(item.clone());
-        item
+        self.action_target.set_launch_at_login_item(item);
+        self.menu.addItem(&NSMenuItem::separatorItem(self.mtm));
+        self.add_item("Quit Paneru", Some(sel!(quitPaneru:)), quit_shortcut);
     }
 
     fn add_item(
@@ -567,12 +564,9 @@ impl MenuBarManager {
         item
     }
 
-    fn show_status(&mut self, state: StatusIconState, tooltip: &str) {
-        if self
-            .current_status
-            .as_ref()
-            .is_some_and(|current| current.0 == state && current.1 == tooltip)
-        {
+    fn show_status(&mut self, state: StatusIconState) {
+        let tooltip = status_tooltip(state);
+        if self.current_status == Some(state) {
             return;
         }
 
@@ -589,7 +583,10 @@ impl MenuBarManager {
             button.setTitle(&NSString::from_str("Paneru"));
         }
         button.setToolTip(Some(&NSString::from_str(tooltip)));
-        self.current_status = Some((state, tooltip.to_owned()));
+        self.current_status = Some(state);
+        if self.publication.publish_after_update() {
+            self.status_item.setVisible(true);
+        }
     }
 }
 

@@ -38,11 +38,13 @@ Current releases are ad-hoc signed and not Apple-notarized, so macOS may warn on
 
 Paneru needs Accessibility permission to move and resize windows.
 
-1. Choose **Continue** in Paneru's setup dialog.
-2. In **System Settings → Privacy & Security → Accessibility**, enable Paneru.
-3. Return to the menu bar; Paneru becomes ready as soon as access is available.
+1. Click the Paneru icon with the yellow dot in the menu bar and choose **Open Accessibility Settings…**.
+2. In **System Settings → Privacy & Security → Accessibility**, turn on Paneru. If it is missing, drag the app icon from the floating guide into the list, or click `+` to select the app.
+3. Confirm the change in macOS. The guide closes and Paneru resumes automatically once macOS reports access.
 
-If Paneru is already listed but permission does not take effect, remove the old entry with the `−` button, add `/Applications/Paneru.app` again with `+`, and enable it.
+If you revoke access, Paneru pauses window management and releases its shortcuts and gestures. The menu still offers troubleshooting, updates, Launch at Login, and Quit. Settings only open on request. If a system prompt interrupts a drag, return to Settings to retry. Otherwise, closing the guide or switching away from Settings dismisses it; choose **Open Accessibility Settings…** to show it again.
+
+If Paneru is already enabled but access does not take effect, select the old entry, remove it with `−`, then add the running copy again and turn it on. **Troubleshooting… → Show Paneru in Finder** reveals the exact app to select.
 
 ## Your first oversized window
 
@@ -69,7 +71,7 @@ The fresh-install configuration provides these menu actions and shortcuts:
 
 Menu commands apply to the window that was focused immediately before you opened the menu. Width and centering actions stay disabled until that window is managed.
 
-The menu bar icon reflects the selected window's state: managed, unmanaged, or no manageable window.
+The menu bar icon reflects the selected window's state: managed, unmanaged, or no manageable window. A yellow dot on the Paneru app icon means window management is paused until you grant Accessibility access.
 
 Paneru saves managed layout state by default. It restores window order, widths—including oversized ratios—and strip position when Paneru or a managed application restarts. A one-off **Toggle Managed** choice is restored from saved strip membership; explicitly switching the window out of Managed Mode removes its durable slot, and static `manage = false` or `floating = true` rules still take precedence. Missing windows are omitted from the live strip without blocking startup and return to their saved slot when relaunched.
 

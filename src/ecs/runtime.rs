@@ -21,6 +21,7 @@ use crate::events::{Event, EventReceiver};
 use crate::manager::{Display, Window};
 use crate::platform::PlatformCallbacks;
 
+pub(crate) mod access;
 mod input_gate;
 #[cfg(test)]
 use input_gate::drain_event_channel;
@@ -140,6 +141,7 @@ impl RuntimeActivity {
 
 #[derive(SystemParam)]
 pub(super) struct RuntimeWork<'w, 's> {
+    access: Option<ResMut<'w, access::AccessMonitor>>,
     repositioning: Query<
         'w,
         's,
@@ -297,7 +299,7 @@ pub(super) fn pump_events(
     platform: Option<NonSendMut<Pin<Box<PlatformCallbacks>>>>,
     mut real_time: Option<ResMut<Time<Real>>>,
     mut synthetic_events: ResMut<SyntheticEventPending>,
-    work: RuntimeWork,
+    mut work: RuntimeWork,
 ) {
     let Some((ref mut platform, incoming_events)) = platform.zip(incoming_events) else {
         // No platform interface or incoming event pipe - probably executing in a unit test.
@@ -306,7 +308,11 @@ pub(super) fn pump_events(
 
     let now = Instant::now();
     let active_scroll = input_gate::active_scroll_work(&work);
-    let activity = runtime_activity(&work, now, active_scroll);
+    let mut activity = runtime_activity(&work, now, active_scroll);
+    if let Some(access) = &work.access {
+        activity.nearest_deadline =
+            RuntimeActivity::nearest([activity.nearest_deadline, Some(access.next_check())]);
+    }
     let synthetic_pending = synthetic_events.take();
     let active_display_id = work.active_display.iter().next().map(Display::id);
     let (received_events, should_exit, outcome) = pump_receiver(
@@ -319,6 +325,21 @@ pub(super) fn pump_events(
             platform.pump_cocoa_event_loop(wait.timeout, frame_display_id);
         },
     );
+    if let Some(access) = work.access.as_deref_mut() {
+        match access.after_pump(
+            Instant::now(),
+            &received_events,
+            should_exit,
+            crate::manager::check_ax_privilege,
+        ) {
+            access::Action::Suspend => {
+                platform.suspend_handlers();
+                return;
+            }
+            access::Action::Rearm => platform.resume_input_tap(),
+            access::Action::Continue => {}
+        }
+    }
     if outcome.did_frame_wait {
         crate::frame_metrics::record_presentation_frame(
             active_scroll || outcome.presented_scroll_input,

@@ -23,6 +23,7 @@ accessibility-sys = "0.2"
 arc-swap = "1.9"
 bevy = { version = "0.18.1", default-features = false, features = ["std"] }
 bitflags = "2.13"
+block2 = { version = "0.6", default-features = false, features = ["alloc"] }
 chrono = "0.4"
 derive_more = { version = "2.1", features = ["deref", "deref_mut"] }
 libc = "0.2"
