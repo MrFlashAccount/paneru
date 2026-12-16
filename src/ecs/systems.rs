@@ -1108,9 +1108,39 @@ pub(super) fn commit_window_size(
     }
 }
 
-/// Restores user-visible window state before Paneru shuts down: clears any
-/// brightness dim, removes the dim/border overlay window, and centers every
-/// managed window on the display its frame center falls in.
+/// Release visual effects using only cached window IDs and Paneru's own
+/// panels. Unlike exit geometry cleanup, this is safe without AX access.
+#[allow(clippy::needless_pass_by_value)]
+pub(crate) fn clear_window_effects(
+    _main_thread: NonSend<AxMainThread>,
+    all_windows: Query<(&Window, Option<&Unmanaged>)>,
+    window_manager: Res<WindowManager>,
+    overlay_mgr: Option<NonSendMut<OverlayManager>>,
+    flash_mgr: Option<NonSendMut<FlashMessageManager>>,
+) {
+    remove_dimming(&window_manager, all_windows.iter());
+    if let Some(mut overlays) = overlay_mgr {
+        overlays.remove_all();
+    }
+    if let Some(mut flash) = flash_mgr {
+        flash.remove();
+    }
+}
+
+fn remove_dimming<'a>(
+    manager: &WindowManager,
+    windows: impl Iterator<Item = (&'a Window, Option<&'a Unmanaged>)>,
+) {
+    let ids = windows
+        .filter(|(_, unmanaged)| !matches!(unmanaged, Some(Unmanaged::Passthrough)))
+        .map(|(window, _)| window.id())
+        .collect::<Vec<_>>();
+    if !ids.is_empty() {
+        manager.dim_windows(&ids, 0.0);
+    }
+}
+
+/// Center managed windows only on a real quit, never on loss of trust.
 #[allow(clippy::needless_pass_by_value)]
 pub(super) fn cleanup_on_exit(
     _main_thread: NonSend<AxMainThread>,
@@ -1121,19 +1151,10 @@ pub(super) fn cleanup_on_exit(
     mut overlay_mgr: Option<NonSendMut<OverlayManager>>,
 ) {
     for _ in exit_events.read() {
-        let ids = all_windows
-            .iter()
-            .filter_map(|(window, unmanaged)| {
-                (!matches!(unmanaged, Some(Unmanaged::Passthrough))).then_some(window.id())
-            })
-            .collect::<Vec<_>>();
-        info!("exit cleanup: restoring {} window(s)", ids.len());
-        window_manager.dim_windows(&ids, 0.0);
-
+        remove_dimming(&window_manager, all_windows.iter());
         if let Some(ref mut overlay_mgr) = overlay_mgr {
             overlay_mgr.remove_all();
         }
-
         let display_bounds = displays.iter().map(Display::bounds).collect::<Vec<_>>();
         if display_bounds.is_empty() {
             return;
@@ -1363,6 +1384,32 @@ mod tests {
     use crate::events::Event;
     use crate::manager::{MockWindowApi, Origin, Size, Window};
     use crate::platform::AxMainThread;
+
+    #[test]
+    fn pause_clears_dimming_without_reading_or_moving_windows() {
+        use crate::manager::{MockWindowManagerApi, WindowManager};
+
+        let mut manager = MockWindowManagerApi::new();
+        manager
+            .expect_dim_windows()
+            .withf(|ids, level| ids == [7] && *level == 0.0)
+            .once()
+            .return_const(());
+        let mut app = App::new();
+        app.insert_non_send_resource(AxMainThread::for_tests())
+            .insert_resource(WindowManager(Box::new(manager)))
+            .add_systems(Update, super::clear_window_effects);
+        // Any native geometry call would fail the mock, as would reading
+        // even the ID of an unmanaged passthrough window.
+        let mut managed = MockWindowApi::new();
+        managed.expect_id().return_const(7);
+        app.world_mut().spawn(Window::new(Box::new(managed)));
+        app.world_mut().spawn((
+            Window::new(Box::new(MockWindowApi::new())),
+            Unmanaged::Passthrough,
+        ));
+        app.update();
+    }
 
     #[test]
     fn ax_observed_user_drag_is_not_repositioned_or_verified() {

@@ -155,7 +155,7 @@ impl MissionControlHandler {
     ///
     /// - Deregisters `AXObserver` notifications.
     /// - Removes the `AXObserver` from the run loop.
-    fn unobserve(&mut self) {
+    pub(super) fn unobserve(&mut self) {
         if let Some((observer, element)) = self.observer.take().zip(self.element.as_ref()) {
             for name in &Self::EVENTS {
                 debug!("{name:?} {:?}", observer.as_ptr::<AXObserverRef>());
@@ -169,9 +169,8 @@ impl MissionControlHandler {
             }
             remove_run_loop(&observer);
             drop(observer);
-        } else {
-            warn!("unobserving without observe or element");
         }
+        self.element = None;
     }
 
     /// The static callback function for the Mission Control `AXObserver`. It dispatches to the `mission_control_handler` method.

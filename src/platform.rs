@@ -231,7 +231,7 @@ impl PlatformCallbacks {
     /// # Side Effects
     ///
     /// - Starts the Cocoa run loop.
-    /// - Requests Accessibility permissions if not already granted.
+    /// - Checks Accessibility silently; only the setup action may request it.
     /// - Activates `CGEventTap`, `CGDisplayReconfigurationCallback`, `AXObserver` for Mission Control,
     ///   `NSWorkspace` observers, and Carbon process event handlers.
     pub fn setup_handlers(&mut self) -> Result<()> {
@@ -253,15 +253,35 @@ impl PlatformCallbacks {
         self.input_mask = Some(RunningInputMask::new(&config));
         self.event_handler = Some(InputHandler::new(self.events.clone(), config).start()?);
 
-        self.notify_handler = Some(NotifyHandler::new(self.events.clone()).start()?);
+        // SkyLight retains its raw callback context for the connection's
+        // lifetime. Register once, not once per Accessibility grant.
+        if self.notify_handler.is_none() {
+            self.notify_handler = Some(NotifyHandler::new(self.events.clone()).start()?);
+            self.workspace_observer.start();
+        }
         self.display_handler = Some(DisplayHandler::new(self.events.clone()).start()?);
         self.process_handler = Some(
             ProcessHandler::new(self.events.clone(), self.workspace_observer.clone()).start()?,
         );
         self.mission_control_observer.observe()?;
-        self.workspace_observer.start();
 
         self.events.send(Event::ProcessesLoaded)
+    }
+
+    pub fn suspend_handlers(&mut self) {
+        // Release input before touching any observer or showing UI.
+        self.event_handler = None;
+        self.input_mask = None;
+        self.process_handler = None;
+        self.display_handler = None;
+        self.mission_control_observer.unobserve();
+        input::set_focused_passthrough(Vec::new());
+    }
+
+    pub fn resume_input_tap(&self) {
+        if let Some(handler) = &self.event_handler {
+            handler.resume_tap();
+        }
     }
 
     /// Rebuilds the event tap after a successful config reload. The new tap is

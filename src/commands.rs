@@ -146,6 +146,10 @@ pub fn set_last_focused_window_target(window_id: WinID) {
     LAST_FOCUSED_WINDOW_TARGET.store(window_id, Ordering::Release);
 }
 
+pub(crate) fn clear_last_focused_window_target() {
+    LAST_FOCUSED_WINDOW_TARGET.store(NO_WINDOW_TARGET, Ordering::Release);
+}
+
 /// Binds target-less parsed commands at their invocation boundary.
 ///
 /// Returning `None` deliberately drops a manage command when no concrete

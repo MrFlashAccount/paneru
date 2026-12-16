@@ -26,13 +26,12 @@ use crate::config::{CONFIGURATION_FILE, Config, WindowParams};
 use crate::ecs::display::FloatingLayer;
 use crate::ecs::layout::LayoutStrip;
 use crate::errors::Result;
-use crate::events::{Event, EventReceiver, EventSender};
+use crate::events::{Event, EventSender};
 use crate::manager::{
     Application, Origin, ProcessApi, Size, Window, WindowManager, WindowManagerApi, WindowManagerOS,
 };
-use crate::menubar::MenuBarManager;
 use crate::overlay::{FlashMessageManager, OverlayManager};
-use crate::platform::{AxMainThread, Modifiers, PlatformCallbacks, WinID, WorkspaceId};
+use crate::platform::{AxMainThread, Modifiers, WinID, WorkspaceId};
 
 mod config_reload;
 pub mod display;
@@ -48,6 +47,7 @@ pub(crate) mod runtime;
 pub mod scroll;
 pub mod state;
 mod systems;
+pub(crate) use systems::clear_window_effects;
 mod triggers;
 mod width_ratio;
 pub mod workspace;
@@ -808,8 +808,8 @@ impl SpawnCommandsExt for Commands<'_, '_> {
     }
 }
 
-pub fn setup_bevy_app(sender: EventSender, receiver: EventReceiver) -> Result<BevyApp> {
-    let window_manager: Box<dyn WindowManagerApi> = Box::new(WindowManagerOS::new(sender.clone()));
+pub fn setup_bevy_app(sender: EventSender, mtm: objc2::MainThreadMarker) -> Result<BevyApp> {
+    let window_manager: Box<dyn WindowManagerApi> = Box::new(WindowManagerOS::new(sender));
     let watcher = window_manager.setup_config_watcher(CONFIGURATION_FILE.as_path())?;
 
     let mut app = BevyApp::new();
@@ -836,20 +836,12 @@ pub fn setup_bevy_app(sender: EventSender, receiver: EventReceiver) -> Result<Be
         .add_plugins(display::DisplayEventsPlugin)
         .add_plugins((register_triggers, register_systems, register_commands));
 
-    let menu_events = sender.clone();
-    let mut platform_callbacks = PlatformCallbacks::new(sender);
-    platform_callbacks.setup_handlers()?;
-    let mtm = platform_callbacks.main_thread_marker;
     let ax_main_thread = AxMainThread::new(mtm);
     let overlay_manager = OverlayManager::new(mtm);
     let flash_message_manager = FlashMessageManager::new(mtm);
-    let menu_bar_manager = MenuBarManager::new(mtm, menu_events);
-    app.insert_non_send_resource(platform_callbacks)
-        .insert_non_send_resource(ax_main_thread)
+    app.insert_non_send_resource(ax_main_thread)
         .insert_non_send_resource(overlay_manager)
-        .insert_non_send_resource(flash_message_manager)
-        .insert_non_send_resource(menu_bar_manager)
-        .insert_non_send_resource(receiver);
+        .insert_non_send_resource(flash_message_manager);
 
     Ok(app)
 }

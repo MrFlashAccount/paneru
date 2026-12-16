@@ -1647,6 +1647,7 @@ dependencies = [
  "arc-swap",
  "bevy",
  "bitflags",
+ "block2",
  "chrono",
  "derive_more",
  "libc",

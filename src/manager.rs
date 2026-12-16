@@ -1,6 +1,4 @@
-use accessibility_sys::{
-    AXIsProcessTrusted, AXIsProcessTrustedWithOptions, kAXTrustedCheckOptionPrompt,
-};
+use accessibility_sys::AXIsProcessTrusted;
 use bevy::ecs::resource::Resource;
 use bevy::math::{IRect, IVec2};
 use core::ptr::NonNull;
@@ -8,7 +6,7 @@ use derive_more::{DerefMut, with_trait::Deref};
 use notify::{RecursiveMode, Watcher};
 use objc2_core_foundation::{
     CFArray, CFDictionary, CFNumber, CFNumberType, CFRetained, CFString, CFType, CGPoint, CGRect,
-    CGSize, kCFBooleanTrue,
+    CGSize,
 };
 use objc2_core_graphics::{
     CGAssociateMouseAndMouseCursorPosition, CGDirectDisplayID, CGDisplayBounds,
@@ -733,22 +731,6 @@ fn existing_application_window_list(
 /// `true` if Accessibility privileges are granted, `false` otherwise.
 pub fn check_ax_privilege() -> bool {
     unsafe { AXIsProcessTrusted() }
-}
-
-/// Requests Accessibility privileges once through the native macOS prompt.
-///
-/// Subsequent permission polling must use [`check_ax_privilege`] so the system
-/// dialog is not requested repeatedly while the application waits.
-pub fn request_ax_privilege() -> bool {
-    unsafe {
-        let keys = [kAXTrustedCheckOptionPrompt
-            .cast::<CFString>()
-            .as_ref()
-            .unwrap()];
-        let values = [kCFBooleanTrue.unwrap()];
-        let opts = CFDictionary::from_slices(&keys, &values);
-        AXIsProcessTrustedWithOptions((&raw const *opts).cast())
-    }
 }
 
 /// Checks if the macOS "Displays have separate Spaces" option is enabled.

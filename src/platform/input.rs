@@ -221,10 +221,16 @@ impl InputHandler {
             Box::new(move |_: Pin<Box<Self>>| {
                 info!("Unregistering event_handler");
                 CFRunLoop::remove_source(&main_loop, Some(&run_loop_source), loop_mode);
-                CFMachPort::invalidate(&port);
                 CGEvent::tap_enable(&port, false);
+                CFMachPort::invalidate(&port);
             }),
         ))
+    }
+
+    pub(super) fn resume_tap(&self) {
+        if let Some(port) = &self.tap_port {
+            CGEvent::tap_enable(port, true);
+        }
     }
 
     /// The C-callback function for the `CGEventTap`. It dispatches to the `input_handler` method.
@@ -243,12 +249,23 @@ impl InputHandler {
     extern "C-unwind" fn callback(
         _: CGEventTapProxy,
         event_type: CGEventType,
-        mut event_ref: NonNull<CGEvent>,
+        event_ref: NonNull<CGEvent>,
         this: *mut c_void,
     ) -> *mut CGEvent {
         if let Some(this) =
             NonNull::new(this).map(|this| unsafe { this.cast::<InputHandler>().as_mut() })
         {
+            // A disabled tap delivers a notification, not keyboard/mouse data.
+            // Never call AX or re-arm the tap inside the input callback.
+            if matches!(
+                event_type,
+                CGEventType::TapDisabledByTimeout | CGEventType::TapDisabledByUserInput
+            ) {
+                if let Some(events) = &this.events {
+                    _ = events.send(Event::InputTapDisabled);
+                }
+                return event_ref.as_ptr();
+            }
             let intercept = this.input_handler(event_type, unsafe { event_ref.as_ref() });
             if intercept {
                 return null_mut();
@@ -256,7 +273,7 @@ impl InputHandler {
         } else {
             error!("Zero passed to Event Handler.");
         }
-        unsafe { event_ref.as_mut() }
+        event_ref.as_ptr()
     }
 
     /// Handles various input events received from the `CGEventTap` callback. It sends corresponding `Event`s.
@@ -278,13 +295,6 @@ impl InputHandler {
         let modifiers = get_modifiers(flags);
 
         let result = match event_type {
-            CGEventType::TapDisabledByTimeout | CGEventType::TapDisabledByUserInput => {
-                info!("Tap Disabled");
-                if let Some(port) = &self.tap_port {
-                    CGEvent::tap_enable(port, true);
-                }
-                Ok(())
-            }
             CGEventType::LeftMouseDown | CGEventType::RightMouseDown => {
                 let point = CGEvent::location(Some(event));
                 events.send(Event::MouseDown { point, modifiers })

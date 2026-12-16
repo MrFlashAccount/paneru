@@ -158,6 +158,10 @@ pub enum Event {
     MenuBarHiddenChanged { msg: String },
     /// Paneru's own status menu is about to open and needs a fresh snapshot.
     StatusMenuOpened,
+    /// Explicit setup action. Only the paused session may open Settings.
+    OpenAccessibilitySettings,
+    /// Ask the main event pump to verify trust before re-enabling input.
+    InputTapDisabled,
     /// Sparkle updater state changed and the status menu label/item is stale.
     UpdaterStatusChanged,
     /// The system has woken from sleep.
